@@ -1,9 +1,12 @@
 """LLM client with provider failover and a deterministic offline composer.
 
 Chain order comes from `LLM_PROVIDERS`. Each provider reports availability; the
-first available one wins per call, and a mid-call failure demotes it for the
-rest of the process. If nothing is available the `offline` composer takes over,
-so the whole farm stays runnable (and testable) with an empty .env.
+first available one wins per call, and a call that fails moves on to the next
+provider. Nothing is parked for the life of the process: a provider that keeps
+failing is held by the circuit breaker in `llm.resilience` for a bounded
+cool-off and re-admitted by one probe call. If nothing is available the
+`offline` composer takes over, so the whole farm stays runnable (and testable)
+with an empty .env.
 """
 
 from __future__ import annotations
@@ -516,6 +519,12 @@ class _LongCat(_OpenAI):
         )
 
 
+#: How long a failed Ollama probe is remembered before the provider is asked
+#: again. One minute: a server that is not running answers "connection refused"
+#: at once, so asking again costs nothing, and `_resolve()` runs on every call.
+OLLAMA_REPROBE_S = 60.0
+
+
 class _Ollama(_Provider):
     name = "ollama"
     supports_deadline = True
@@ -526,9 +535,14 @@ class _Ollama(_Provider):
         self._timeout = timeout
         self._proxy = proxy or ""
         self._ready: bool | None = None
+        self._checked_at = float("-inf")
 
     async def available(self) -> bool:
-        if self._ready is False:
+        if self._ready is False and res.now() - self._checked_at < OLLAMA_REPROBE_S:
+            # A local Ollama is something an operator starts by hand, often
+            # after the farm. A failed probe used to latch `False` for the life
+            # of the process, so a server that came up later was never reached
+            # again without a restart. Now it is remembered for one window.
             return False
         try:
             import httpx
@@ -538,6 +552,7 @@ class _Ollama(_Provider):
             self._ready = resp.status_code == 200
         except Exception:
             self._ready = False
+        self._checked_at = res.now()
         return bool(self._ready)
 
     async def complete(
