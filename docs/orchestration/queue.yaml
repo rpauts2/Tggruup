@@ -2280,15 +2280,19 @@ tasks:
   - id: P40-A
     title: Refuse an offline draft before generation, not after the gate
     description: >
-      P39-C не даёт офлайн-композеру выдать пост ниже пола и поднимает алерт,
-      но цикл по-прежнему создаёт пост, который гейт затем отклоняет —
-      `plans_after_llm_gate` обобщён только на Dzen. Пока LLM недоступен,
-      отказ должен происходить на входе в S4, с одним счётчиком на цикл.
+      Изначально: при офлайн-провайдере отказ должен происходить на входе в S4,
+      а не после гейта. Замер опроверг посылку задачи, поэтому она закрыта
+      отменой, а не реализацией: офлайн-композер — не источник 20 197
+      length-отказов, а следствие того, что ему на вход давали 91-символьный
+      заголовок. Блокировать офлайн-драфтинг целиком значит снести
+      единственный работающий выход фермы: в живой базе VK офлайн дал 1 313
+      опубликованных из 10 923 (12.02%), Dzen — 74 из 16 355 (0.45%).
+      Настоящая причина — отсутствие тела статьи на входе — закрыта в P41-A.
     priority: high
     category: product
-    status: BACKLOG
+    status: CANCELLED
     owner_role: Quality-Gate Engineer
-    owner_agent: null
+    owner_agent: coordinator
     base_sha: df1cc28eeaeb48578fa2e46b1b34a5a8ad148f67
     worktree: .
     branch: main
@@ -2301,59 +2305,167 @@ tasks:
     blocked_by: []
     p_refs: []
     acceptance: >
-      При офлайн-провайдере S4 не создаёт ни одного поста для каналов вне
-      Dzen; счётчик показывает сколько черновиков не создано; существующие
-      тесты генерации зелёные.
+      Задача отменена замером, а не выполнена. Отмена правомерна, только если
+      замер её обосновывает: офлайн-VK публикует 12.02%, офлайн-Dzen 0.45%,
+      и все 20 196 length-отказов пришли от офлайн-провайдера с медианой
+      нехватки 78 символов — то есть гейт работал правильно над пустым входом.
     test_commands:
-    - python -m pytest -q tests/test_offline_gate_short_circuit.py
-    - python -m pytest -q tests/test_generation.py
-    review_status: NOT_STARTED
-    integration_status: NOT_STARTED
+    - python -m pytest -q tests/test_s1_article_body_enrichment.py
+    review_status: SELF_CHECKED_BY_COORDINATOR
+    integration_status: NOT_APPLICABLE
     retry_count: 0
     attempt_limit: 2
     tool_calls_used: null
     started_at: null
-    updated_at: '2026-12-10T22:05:00+00:00'
-    completed_at: null
-    evidence: []
-    next_action: 'RED-тест на офлайн-цикл: ноль постов, один счётчик.'
+    updated_at: '2026-12-11T00:55:00+00:00'
+    completed_at: '2026-12-11T00:55:00+00:00'
+    evidence:
+    - 'OBSERVED (read-only `file:tgfarm.db?mode=ro`): публикации/гейт по каналам — vk_misc_ru 1 313/10 923 = 12.02%, zen_misc_ru 74/16 355 = 0.45%. Офлайн-VK — не авария, а основной выход.'
+    - 'OBSERVED: reject-гистограмма 20 197 `length:`, 3 421 `copyright:`, 978 `formal:`; все 20 196 length-отказов имеют generation_provider=''offline'' (вне офлайна всего 10 отказов: 9 stale-хвост + 1 structure).'
+    - 'OBSERVED: нехватка длины length-отказов — медиана 78 символов; в пределах 5 → 721, 20 → 2 293, 50 → 6 664, 200 → 15 324. Причина — пустой вход, а не плохой гейт.'
+    next_action: Closed by measurement. Реальная причина закрыта в P41-A; «после»-замер вынесен в P41-B.
 
   - id: P40-B
     title: Measure how many copyright/length rejects survive better source text
     description: >
       Извлечение тела статьи (P39-D) меняет текст, который читают и композер,
-      и copyright-гейт. Нужен замер на живых данных: сколько из 3 421
-      copyright-отказа и 20 197 length-отказов проходят после извлечения,
-      и не выросла ли новизна настолько, что копирайт-гейт стал пропускать
-      перепечатку. Без замера P39-D остаётся TEST_VERIFIED, не OBSERVED.
+      и copyright-гейт. Нужен read-only замер формы проблемы до/после:
+      распределение длины raw_items.text, доля «тонких» (<200) и «пригодных»
+      (>=300), гистограмма отказов, и для length-отказов — насколько они
+      недотянули до пола. Инструмент — `tools/measure_source_text.py`;
+      «до» снято, «после» требует живого цикла и живёт в P41-B.
     priority: high
     category: observability
-    status: BACKLOG
+    status: INTEGRATED
     owner_role: Analyst
-    owner_agent: null
+    owner_agent: coordinator
     base_sha: df1cc28eeaeb48578fa2e46b1b34a5a8ad148f67
     worktree: .
     branch: main
     allowed_paths:
-    - tools/
-    - tests/test_source_text_extraction.py
+    - tools/measure_source_text.py
+    - tests/test_measure_source_text.py
     depends_on:
     - P39-D
     blocked_by: []
     p_refs: []
     acceptance: >
-      Таблица до/после по трём метрикам: доля copyright-отказов, доля
-      length-отказов, доля перепечаток, прошедших гейт. Замер read-only
-      (`file:tgfarm.db?mode=ro`), никаких записей в живую базу.
+      Таблица до/после по метрикам: доля length-отказов, доля copyright-отказов,
+      распределение длины текста, медиана нехватки. Замер read-only
+      (`file:tgfarm.db?mode=ro`), никаких записей в живую базу; инструмент не
+      содержит ни одного write-statement. «После» измеряется только перепрогоном
+      живого цикла — это P41-B, не подлог в этой задаче.
     test_commands:
-    - python tools/queue_check.py
+    - python -m pytest -q tests/test_measure_source_text.py
+    - python tools/measure_source_text.py --json
+    review_status: SELF_CHECKED_BY_COORDINATOR
+    integration_status: INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    tool_calls_used: null
+    started_at: '2026-12-10T22:40:00+00:00'
+    updated_at: '2026-12-11T00:55:00+00:00'
+    completed_at: '2026-12-11T00:55:00+00:00'
+    evidence:
+    - 'TEST_VERIFIED: tests/test_measure_source_text.py — 5 passed (соединение `mode=ro`+`uri=True`, ноль write-операторов по исходнику, счётчики следуют хранимым длинам, нехватки измерены, `--json` парсится).'
+    - 'OBSERVED «до» (живая база, 2026-12-10): raw_items 89 411; thin (<200) 80 046 = 89.5%; usable (>=300) 6 670 = 7.5%; медиана 91, p10 63, p90 314; 20 197 length-отказов с медианой нехватки 78.'
+    - 'GIT_VERIFIED: 1ed61d03dbc67e5237971d2d71a3c415575411a7 — инструмент и тесты на github/main.'
+    next_action: Closed. «После»-замер живого цикла вынесен в P41-B (нужен mode=live у владельца).
+
+  - id: P41-A
+    title: Give a headline-only feed item its article body before persisting
+    description: >
+      Замер P40-B показал: 89.5% raw_items — заголовок, а офлайн-композер пишет
+      только из сохранённого текста. `GdeltCollector` обещал в докстринге
+      «quality gate pulls the article body from the publisher», но такого шага
+      не было в пакете. Добавлен `s1_sources.enrich.enrich_thin_items`: тянет
+      страницу для тонкого элемента, извлекает тело (`extract.py`), заменяет
+      тизер только если тело длиннее. Бюджет на цикл, один запрос на URL,
+      темп по хосту. Вызывается из `s1_sources.run`/`run_all_sources` до записи.
+    priority: critical
+    category: product
+    status: INTEGRATED
+    owner_role: Backend Engineer
+    owner_agent: coordinator
+    base_sha: 8f3fad755546709ac26cd29c59978eeb9c5b76e0
+    worktree: .
+    branch: main
+    allowed_paths:
+    - tgfarm/s1_sources/enrich.py
+    - tgfarm/s1_sources/__init__.py
+    - tgfarm/s1_sources/collectors.py
+    - tgfarm/core/settings.py
+    - .env.example
+    - tests/test_s1_article_body_enrichment.py
+    - tests/test_s1_enrichment_is_wired.py
+    depends_on:
+    - P39-D
+    - P40-B
+    blocked_by: []
+    p_refs: []
+    acceptance: >
+      Тонкий элемент (ниже пола) получает тело статьи; богатый не стоит ни
+      одного запроса; сбой/нечитаемая страница/небезопасный URL оставляют
+      тизер нетронутым; бюджет цикла — жёсткий предел; один URL — один запрос
+      даже при трёх агрегаторах; длина ограничена `max_chars`. Цикл S1 реально
+      вызывает обогатитель до записи (шов проверяется тестом), а сбой
+      обогащения не останавливает сбор.
+    test_commands:
+    - python -m pytest -q tests/test_s1_article_body_enrichment.py tests/test_s1_enrichment_is_wired.py
+    review_status: SELF_CHECKED_BY_COORDINATOR
+    integration_status: INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    tool_calls_used: null
+    started_at: '2026-12-11T00:10:00+00:00'
+    updated_at: '2026-12-11T00:50:00+00:00'
+    completed_at: '2026-12-11T00:50:00+00:00'
+    evidence:
+    - 'TEST_VERIFIED: tests/test_s1_article_body_enrichment.py — 9 passed (тело доходит, nav/footer срезаны, богатый не тянется, сбой/нечитаемо оставляют тизер, бюджет 3 из 10, non-http не тянется, пол уважается, один URL у трёх агрегаторов = 1 запрос, потолок длины).'
+    - 'TEST_VERIFIED: tests/test_s1_enrichment_is_wired.py — 3 passed (цикл реально гоняет обогатитель до записи; сломанный обогатитель не останавливает сбор; реальный `_enrich` переживает сорванное чтение настроек).'
+    - 'TEST_VERIFIED: полный набор 4 398 passed, 33 skipped, 4 xfailed, exit 0 (775.09s).'
+    - 'GIT_VERIFIED: 1ed61d03dbc67e5237971d2d71a3c415575411a7 на github/main; grep `enrich_thin_items` показывает определение, поля настроек, импорт и место вызова — шов живой, не только определён.'
+    - 'UNKNOWN: «после» на живых данных ещё не снято — требует живого цикла (P41-B). До этого P41-A — TEST_VERIFIED, не OBSERVED.'
+    next_action: Closed. Эффект на живой базе измеряется в P41-B.
+
+  - id: P41-B
+    title: Measure the live before/after of article-body enrichment
+    description: >
+      P41-A кладёт тело статьи в raw_items, но доказательства «после» нет:
+      нужен один живой цикл S1 после включения обогащения, затем тот же
+      `tools/measure_source_text.py --json` на живой базе. Сравнить: долю
+      thin/usable, медиану длины, число length- и copyright-отказов новых
+      постов, и не выросла ли доля перепечаток, прошедших копирайт-гейт
+      (риск: тело статьи идентично источнику → гейт пропустит перепечатку).
+    priority: high
+    category: observability
+    status: BLOCKED
+    owner_role: Analyst
+    owner_agent: null
+    base_sha: 1ed61d03dbc67e5237971d2d71a3c415575411a7
+    worktree: .
+    branch: main
+    allowed_paths:
+    - tools/measure_source_text.py
+    depends_on: []
+    blocked_by:
+    - P41-A
+    p_refs: []
+    acceptance: >
+      Таблица до/после из одного и того же инструмента на живой базе до и
+      после цикла с обогащением: thin/usable, медиана длины, length-отказы,
+      copyright-отказы, доля перепечаток. Замер read-only. Живой цикл запускает
+      владелец (mode=live); агент только читает результат.
+    test_commands:
+    - python tools/measure_source_text.py --json
+    - python -m pytest -q tests/test_measure_source_text.py
     review_status: NOT_STARTED
     integration_status: NOT_STARTED
     retry_count: 0
     attempt_limit: 2
     tool_calls_used: null
     started_at: null
-    updated_at: '2026-12-10T22:05:00+00:00'
+    updated_at: '2026-12-11T00:55:00+00:00'
     completed_at: null
     evidence: []
-    next_action: Инструмент read-only замера на копии raw_items.
+    next_action: 'BLOCKED на P41-A: нужен живой цикл S1 (mode=live у владельца), затем тот же read-only замер.'

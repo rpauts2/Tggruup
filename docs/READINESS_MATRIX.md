@@ -75,7 +75,7 @@ Scheduler-reachable** ниже переподтверждены на текущ�
 
 | Этап | Implemented | Offline-tested | Scheduler-reachable | Live-observed |
 |---|---|---|---|---|
-| **S1 Research** (`tgfarm/s1_sources/`) | CODE_VERIFIED — collectors.py, telegram_source.py; регистрация `tgfarm/pipeline.py:1530` | TEST_VERIFIED — test_s1_dedup_reprints.py, test_collector_registry.py; РЕАЛЬНАЯ сетевая сборка офлайн недостижима и это закреплено strict-xfail (tests/test_autonomy_chain_offline.py:1202) | CODE_VERIFIED — job `cycle`, `tgfarm/pipeline.py:2772` (сбор за `collect=True`) | OBSERVED — `s1_collect` ok 1626 строк, последняя 2026-11-06 13:06:55 (запрос A3); в базе 151 источник, включено 60 |
+| **S1 Research** (`tgfarm/s1_sources/`) | CODE_VERIFIED — collectors.py, telegram_source.py, extract.py, enrich.py; регистрация `tgfarm/pipeline.py:1530`; `run`/`run_all_sources` зовут `enrich_thin_items` до записи (`__init__.py`) | TEST_VERIFIED — test_s1_dedup_reprints.py, test_collector_registry.py, test_source_text_extraction.py (8), test_s1_article_body_enrichment.py (9), test_s1_enrichment_is_wired.py (3); РЕАЛЬНАЯ сетевая сборка офлайн недостижима и это закреплено strict-xfail (tests/test_autonomy_chain_offline.py:1202) | CODE_VERIFIED — job `cycle`, `tgfarm/pipeline.py:2772` (сбор за `collect=True`) | OBSERVED «до», UNKNOWN «после» — `s1_collect` ok 1626 строк, последняя 2026-11-06 13:06:55 (запрос A3); в базе 151 источник, включено 60. Замер 2026-12-10 (read-only): 89 411 raw_items, медиана текста 91 символ, thin (<200) 89.5%, usable (>=300) 7.5%. Обогащение тела статьи (P41-A) в живом цикле ещё не прогонялось — «после» это P41-B |
 | **S2 Trend Scout** (`tgfarm/s2_trends/`) | CODE_VERIFIED — `__init__.py`, `pipeline.py:1532` | TEST_VERIFIED — test_autonomy_chain_offline.py:851, :860; test_s2_trend_acceleration.py | CODE_VERIFIED — job `cycle` | OBSERVED — `s2_trends` ok 2494 строки, последняя 2026-11-06 13:08:46 |
 | **S3 Topic Router** (`tgfarm/s3_router/`) | CODE_VERIFIED — `__init__.py` (plan_cluster, skip-реестр) | TEST_VERIFIED — test_router_capability.py, test_router_skips_api.py, test_pipeline.py | CODE_VERIFIED — отдельного джоба нет; вызывается из недр S4/S5: s4_generation/__init__.py:1888, s5_quality/__init__.py:487 | INFERRED — собственный строк журнала у этапа нет; выводим из `s4_generate` ok 2437 (последняя 2026-11-05 12:46:48) — маршрутизация произошла бы внутри, но доказывающей строки нет |
 | **S4 Writer + Fact Checker** (`tgfarm/s4_generation/`) | CODE_VERIFIED — `__init__.py`, memory.py; `pipeline.py:1543` | TEST_VERIFIED — test_autonomy_chain_offline.py:1029 (провенанс черновика); test_s4_durable_format_lessons.py | CODE_VERIFIED — job `cycle` | OBSERVED — `s4_generate` ok 2437; сбой фиксировался: 83 строки «stage s4_generate failed» в farm_serve25.log (grep A4); в логе 16:47 виден LLM-фолбэк на offline fallback |
@@ -92,10 +92,13 @@ Scheduler-reachable** ниже переподтверждены на текущ�
 
 ## Слабое звено каждого ряда — один исполнимый шаг
 
-- **S1** — слабое: Offline-tested (реальный сбор в strict-xfail). Шаг: дать
-  collectors точку входа с инъектированным транспортом вместо сети; маркер
-  tests/test_autonomy_chain_offline.py:1202 снимется сам через XPASS, и это и
-  есть сигнал, не решение — решение примет координатор.
+- **S1** — слабое: Offline-tested (реальный сбор в strict-xfail) и «после» не
+  снято. Шаг: дать collectors точку входа с инъектированным транспортом вместо
+  сети; маркер tests/test_autonomy_chain_offline.py:1202 снимется сам через
+  XPASS, и это и есть сигнал, не решение — решение примет координатор. Второй
+  шаг — P41-B: прогнать `tools/measure_source_text.py --json` после одного
+  живого цикла S1 с обогащением и сравнить thin/usable и length-отказы с
+  замером 2026-12-10 (до этого обогащение — TEST_VERIFIED, не OBSERVED).
 - **S2** — слабое: Live-observed по глубине (счётчики строк журнала пусты).
   Шаг: задеплоить сборку базы и после следующего цикла повторить запрос A3 —
   ждать `meta.counters="measured"` вместо `{}`.
