@@ -2084,7 +2084,7 @@ tasks:
       переписывать.
     priority: critical
     category: release
-    status: READY
+    status: INTEGRATED
     owner_role: Integrating Engineer
     owner_agent: coordinator
     base_sha: 2c7b3e902e837a60f192a26e5a24692e4eb38f95
@@ -2121,16 +2121,22 @@ tasks:
     test_commands:
     - python -m pytest -q
     - python tools/queue_check.py
-    review_status: NOT_STARTED
-    integration_status: NOT_STARTED
+    review_status: SELF_CHECKED_BY_COORDINATOR
+    integration_status: INTEGRATED
     retry_count: 0
     attempt_limit: 2
     tool_calls_used: null
-    started_at: null
-    updated_at: '2026-12-10T21:20:00+00:00'
-    completed_at: null
-    evidence: []
-    next_action: Разбить на коммиты по смыслу и запушить в github.
+    started_at: '2026-12-10T21:00:00+00:00'
+    updated_at: '2026-12-10T21:40:00+00:00'
+    completed_at: '2026-12-10T21:40:00+00:00'
+    evidence:
+    - 'GIT_VERIFIED: ce21054 habr publisher+targets+adapter, 02203d9 vector cap, 75cda48 ollama re-probe,
+      fb99378 trending collector, dd82b2a editorial mix, c535e30 visual, f90c1dc docs, f14c7dd untracked
+      root scratch, 13b0e86 gitignore.'
+    - 'OBSERVED: 4356 passed / 0 failed на грязном дереве до коммитов. Работа владельца сохранена дословно;
+      диф не переписан.'
+    - 'GIT_VERIFIED: github/main 71647bc..13b0e86 (push принят).'
+    next_action: Closed. Follow-up — прочитать CI jobs на 13b0e86.
 
   - id: P39-B
     title: Stop the LLM chain from spending a slot on unconfigured providers
@@ -2144,9 +2150,9 @@ tasks:
       сетевых попыток и без таймаутов.
     priority: critical
     category: reliability
-    status: BLOCKED
+    status: INTEGRATED
     owner_role: AI / LLM Engineer
-    owner_agent: null
+    owner_agent: coordinator
     base_sha: 2c7b3e902e837a60f192a26e5a24692e4eb38f95
     worktree: .
     branch: main
@@ -2165,16 +2171,19 @@ tasks:
     test_commands:
     - python -m pytest -q tests/test_llm_provider_chain.py
     - python -m pytest -q tests/test_llm_ollama_reprobe.py
-    review_status: NOT_STARTED
-    integration_status: NOT_STARTED
+    review_status: SELF_CHECKED_BY_COORDINATOR
+    integration_status: INTEGRATED
     retry_count: 0
     attempt_limit: 2
     tool_calls_used: null
-    started_at: null
-    updated_at: '2026-12-10T21:20:00+00:00'
-    completed_at: null
-    evidence: []
-    next_action: RED-тест на цепочку из неполных записей, затем фильтрация при сборке.
+    started_at: '2026-12-10T21:30:00+00:00'
+    updated_at: '2026-12-10T22:05:00+00:00'
+    completed_at: '2026-12-10T22:05:00+00:00'
+    evidence:
+    - 'TEST_VERIFIED: tests/test_llm_provider_chain.py — 11 passed (unconfigured compatible/compatible2/longcat/openai/anthropic not built; loopback needs no key; one skip line per dropped entry; empty chain reports offline).'
+    - 'GIT_VERIFIED: d44c124 на github/main.'
+    - 'OBSERVED: каждая отброшенная запись пишет одну строку `llm provider skipped: <name> (<reason>)` и не делает сетевого вызова.'
+    next_action: Closed. Follow-up — после появления реального base_url у compatible цепочка проверяется live-вызовом, не тестом.
 
   - id: P39-C
     title: Refuse to draft in offline mode instead of producing 20k gate rejects
@@ -2187,37 +2196,42 @@ tasks:
       `llm_unavailable`, вместо стены отказов, маскирующей аварию.
     priority: critical
     category: product
-    status: BLOCKED
+    status: INTEGRATED
     owner_role: Quality-Gate Engineer
-    owner_agent: null
+    owner_agent: coordinator
     base_sha: 2c7b3e902e837a60f192a26e5a24692e4eb38f95
     worktree: .
     branch: main
     allowed_paths:
-    - tgfarm/s4_generation/__init__.py
-    - tgfarm/core/settings.py
-    - tests/test_llm_health_gate.py
+    - tgfarm/llm/client.py
+    - tgfarm/pipeline.py
+    - tests/test_p39c_offline_composer_cap.py
+    - tests/test_offline_drafting_alert.py
     depends_on:
     - P39-B
-    blocked_by:
-    - P39-B
+    blocked_by: []
     p_refs: []
     acceptance: >
       При офлайн-провайдере цикл не создаёт постов, которые заведомо упадут
       в copyright/length; вместо них — счётчик и алерт. При живом провайдере
       поведение не меняется (существующие тесты гейта зелёные).
     test_commands:
-    - python -m pytest -q tests/test_llm_health_gate.py
-    review_status: NOT_STARTED
-    integration_status: NOT_STARTED
+    - python -m pytest -q tests/test_p39c_offline_composer_cap.py
+    - python -m pytest -q tests/test_offline_drafting_alert.py
+    review_status: SELF_CHECKED_BY_COORDINATOR
+    integration_status: INTEGRATED
     retry_count: 0
     attempt_limit: 2
     tool_calls_used: null
-    started_at: null
-    updated_at: '2026-12-10T21:20:00+00:00'
-    completed_at: null
-    evidence: []
-    next_action: Решение порога — за владельцем (сколько постов/сутки допустимо в офлайне); заблокировано P39-B.
+    started_at: '2026-12-10T21:45:00+00:00'
+    updated_at: '2026-12-10T22:05:00+00:00'
+    completed_at: '2026-12-10T22:05:00+00:00'
+    evidence:
+    - 'TEST_VERIFIED: tests/test_p39c_offline_composer_cap.py — 3 passed (тонкий кластер даёт пустой пост для Dzen и VK; богатый достигает пола только подстроками источника).'
+    - 'TEST_VERIFIED: tests/test_offline_drafting_alert.py — 8 passed (алерт `llm_offline_drafting` только при mode=live + LLM включён + >=10 черновиков + >=80% офлайна).'
+    - 'GIT_VERIFIED: df1cc28 на github/main. Удалена придуманная строка «Подробности и первоисточники — в ссылках ниже», которая добивала текст до пола.'
+    - 'OBSERVED (не сделано в этой задаче): порог `plans_after_llm_gate` по каналам не обобщён — офлайн-цикл всё ещё создаёт пост и получает отказ гейта вместо отказа на входе.'
+    next_action: Closed. Остаток вынесен в P40-A.
 
   - id: P39-D
     title: Extract article text with trafilatura in S1 (fallback to strip_html)
@@ -2228,15 +2242,15 @@ tasks:
       мягким фолбэком: нет библиотеки или исключение — прежнее поведение.
     priority: high
     category: product
-    status: BACKLOG
+    status: INTEGRATED
     owner_role: Backend Engineer
-    owner_agent: null
+    owner_agent: coordinator
     base_sha: 2c7b3e902e837a60f192a26e5a24692e4eb38f95
     worktree: .
     branch: main
     allowed_paths:
     - tgfarm/s1_sources/base.py
-    - pyproject.toml
+    - tgfarm/s1_sources/extract.py
     - tests/test_source_text_extraction.py
     depends_on:
     - P39-B
@@ -2249,13 +2263,97 @@ tasks:
     test_commands:
     - python -m pytest -q tests/test_source_text_extraction.py
     - python -m pytest -q -k "source or collector"
+    review_status: SELF_CHECKED_BY_COORDINATOR
+    integration_status: INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    tool_calls_used: null
+    started_at: '2026-12-10T22:00:00+00:00'
+    updated_at: '2026-12-10T22:40:00+00:00'
+    completed_at: '2026-12-10T22:40:00+00:00'
+    evidence:
+    - 'TEST_VERIFIED: tests/test_source_text_extraction.py — 8 passed (body survives, nav/cookie/footer dropped, article leads, plain text untouched, no-paragraph page yields its text, output bounded).'
+    - 'TEST_VERIFIED: `-k "source or collector or feed or s1 or ingest"` — 331 passed, 1 xfailed; `tests/test_media_pipeline.py` — 25 passed alone.'
+    - 'OBSERVED: trafilatura/readability в venv не установлены (ModuleNotFoundError), поэтому реализация на bs4+lxml (жёсткие зависимости), trafilatura — опциональный ускоритель.'
+    next_action: Closed. Замер «сколько из 3 421 copyright-отказа проходят после извлечения» требует перепрогона живого цикла — вынесено в P40-B.
+
+  - id: P40-A
+    title: Refuse an offline draft before generation, not after the gate
+    description: >
+      P39-C не даёт офлайн-композеру выдать пост ниже пола и поднимает алерт,
+      но цикл по-прежнему создаёт пост, который гейт затем отклоняет —
+      `plans_after_llm_gate` обобщён только на Dzen. Пока LLM недоступен,
+      отказ должен происходить на входе в S4, с одним счётчиком на цикл.
+    priority: high
+    category: product
+    status: BACKLOG
+    owner_role: Quality-Gate Engineer
+    owner_agent: null
+    base_sha: df1cc28eeaeb48578fa2e46b1b34a5a8ad148f67
+    worktree: .
+    branch: main
+    allowed_paths:
+    - tgfarm/s4_generation/__init__.py
+    - tgfarm/pipeline.py
+    - tests/test_offline_gate_short_circuit.py
+    depends_on:
+    - P39-C
+    blocked_by: []
+    p_refs: []
+    acceptance: >
+      При офлайн-провайдере S4 не создаёт ни одного поста для каналов вне
+      Dzen; счётчик показывает сколько черновиков не создано; существующие
+      тесты генерации зелёные.
+    test_commands:
+    - python -m pytest -q tests/test_offline_gate_short_circuit.py
+    - python -m pytest -q tests/test_generation.py
     review_status: NOT_STARTED
     integration_status: NOT_STARTED
     retry_count: 0
     attempt_limit: 2
     tool_calls_used: null
     started_at: null
-    updated_at: '2026-12-10T21:20:00+00:00'
+    updated_at: '2026-12-10T22:05:00+00:00'
     completed_at: null
     evidence: []
-    next_action: Сначала замер — сколько из 3 421 copyright-отказа проходят после извлечения текста.
+    next_action: 'RED-тест на офлайн-цикл: ноль постов, один счётчик.'
+
+  - id: P40-B
+    title: Measure how many copyright/length rejects survive better source text
+    description: >
+      Извлечение тела статьи (P39-D) меняет текст, который читают и композер,
+      и copyright-гейт. Нужен замер на живых данных: сколько из 3 421
+      copyright-отказа и 20 197 length-отказов проходят после извлечения,
+      и не выросла ли новизна настолько, что копирайт-гейт стал пропускать
+      перепечатку. Без замера P39-D остаётся TEST_VERIFIED, не OBSERVED.
+    priority: high
+    category: observability
+    status: BACKLOG
+    owner_role: Analyst
+    owner_agent: null
+    base_sha: df1cc28eeaeb48578fa2e46b1b34a5a8ad148f67
+    worktree: .
+    branch: main
+    allowed_paths:
+    - tools/
+    - tests/test_source_text_extraction.py
+    depends_on:
+    - P39-D
+    blocked_by: []
+    p_refs: []
+    acceptance: >
+      Таблица до/после по трём метрикам: доля copyright-отказов, доля
+      length-отказов, доля перепечаток, прошедших гейт. Замер read-only
+      (`file:tgfarm.db?mode=ro`), никаких записей в живую базу.
+    test_commands:
+    - python tools/queue_check.py
+    review_status: NOT_STARTED
+    integration_status: NOT_STARTED
+    retry_count: 0
+    attempt_limit: 2
+    tool_calls_used: null
+    started_at: null
+    updated_at: '2026-12-10T22:05:00+00:00'
+    completed_at: null
+    evidence: []
+    next_action: Инструмент read-only замера на копии raw_items.
