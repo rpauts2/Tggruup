@@ -1315,6 +1315,11 @@ def compose_offline_post(
     else:
         total_budget = int(persona.get("max_chars", 600))
         floor = int(persona.get("min_chars", 150))
+    # The same offline floor S5 applies (`gate_length`): a deterministic draft is
+    # held to min(persona floor, 300 on Dzen / 200 elsewhere), never to the
+    # online budget. Measuring against the full persona floor here would refuse
+    # drafts the gate would happily accept, and short-circuiting the demo path.
+    floor = min(floor, 300 if persona.get("platform") == "dzen" else 200)
     budget = max(80, total_budget - len(hook) - cta_cost)
     min_budget = max(0, floor - len(hook))
 
@@ -1333,9 +1338,24 @@ def compose_offline_post(
     if not body_parts:
         body_parts = [hook_title]
     body = "\n\n".join(body_parts)
-    if persona.get("platform") == "dzen" and len(body) < min_budget:
-        body_parts.append("Подробности и первоисточники — в ссылках ниже.")
-        body = "\n\n".join(body_parts)
+
+    # Padding is not an option. The old Dzen path appended a fixed
+    # "Подробности и первоисточники — в ссылках ниже." line to reach the floor;
+    # that is invented text on a page whose every sentence is judged against
+    # sources, and it made a short draft look publishable. A cluster that cannot
+    # fill the floor is reported as empty so the caller skips it instead of
+    # producing a post the length gate will reject (20,197 of the live farm's
+    # 25,481 rejections were exactly this).
+    if len(" ".join([hook, body])) < floor:
+        return {
+            "hook": "",
+            "body": "",
+            "sources": [],
+            "hashtags": [],
+            "cta": None,
+            "claims": [],
+            "language": lang,
+        }
 
     sources = []
     seen: set[str] = set()

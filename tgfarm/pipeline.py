@@ -280,6 +280,64 @@ async def _stage(result: CycleResult, name: str, coro, *, meta: dict | None = No
         return None
 
 
+def _recent_draft_provenance(session, current: datetime) -> tuple[int, float]:
+    """How many drafts the window holds, and what share of them is offline.
+
+    Reads `posts` only: S4 stamps `generation_provider` on every draft, so this
+    is the one place that can tell "the farm wrote nothing" from "the farm wrote
+    text its own gates will refuse". A window with no drafts returns
+    `(0, 0.0)` rather than dividing by zero or pretending a healthy mix.
+    """
+    from tgfarm.db.models import Post as PostRow
+
+    cutoff = current - timedelta(hours=6)
+    rows = session.execute(
+        select(PostRow.generation_provider, func.count())
+        .where(PostRow.created_at >= cutoff)
+        .group_by(PostRow.generation_provider)
+    ).all()
+    drafts = sum(int(count) for _provider, count in rows)
+    if not drafts:
+        return 0, 0.0
+    offline = sum(int(count) for provider, count in rows if (provider or "offline") == "offline")
+    return drafts, offline / drafts
+
+
+def _offline_drafting_alert(
+    *,
+    mode: str,
+    offline_share: float,
+    drafts: int,
+    llm_enabled: bool,
+) -> dict | None:
+    """Warn when a live farm drafts almost everything with the offline composer.
+
+    The existing generation alert only fires when an `s4_generate` run ends in
+    `error`. An offline draft is a *successful* run, so 167,011 offline fallbacks
+    against 24 real calls produced no alert at all while the gate stack rejected
+    25,481 posts. This names the actual failure: there is a model configured in
+    principle, but it is not answering.
+    """
+    if mode != "live" or not llm_enabled:
+        return None
+    if int(drafts) < 10:
+        # A handful of drafts is a cold start, not a verdict.
+        return None
+    share = float(offline_share)
+    if share < 0.8:
+        return None
+    return {
+        "level": "error",
+        "code": "llm_offline_drafting",
+        "message": (
+            f"{share:.0%} из {int(drafts)} черновиков за 6 ч собраны офлайн-композером. "
+            "Ферма пишет, но собственные гейты это отвергают. Проверь LLM-провайдера "
+            "(ключ, квоту, LLM_PROVIDERS) — публикации возобновятся только после того, "
+            "как отвечать начнёт модель, а не шаблон."
+        ),
+    }
+
+
 def _ai_budget_alert(
     charged_calls: int,
     daily_budget: int,
@@ -968,6 +1026,17 @@ def collect_alerts(now: datetime | None = None) -> list[dict]:
                 "message": f"генерация падает: {(last_generate.error or '')[:160]}",
             }
         )
+
+    draft_count, offline_share = _recent_draft_provenance(session, current)
+    chain = list(getattr(settings, "provider_chain", []) or [])
+    offline_alert = _offline_drafting_alert(
+        mode=str(getattr(settings, "mode", "dry")),
+        offline_share=offline_share,
+        drafts=draft_count,
+        llm_enabled=any(name != "offline" for name in chain),
+    )
+    if offline_alert is not None:
+        alerts.append(offline_alert)
     if last_backup is not None and last_backup.status == "error":
         backup_meta = last_backup.meta or {}
         if backup_meta.get("local_verified"):
