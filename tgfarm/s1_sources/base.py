@@ -255,7 +255,13 @@ def to_raw(
     url = (url or "").strip()
     if len(title) < 8 or not url.lower().startswith("http"):
         return None
-    clean_text = strip_html(text or "")[:6000]
+    # A feed that carries the whole article in `content` hands us markup; keep
+    # the body and drop the furniture instead of stripping every tag and hoping.
+    # `extract_article_text` falls back to `strip_html` for plain text, so a
+    # summary that is already prose is unchanged.
+    from tgfarm.s1_sources.extract import extract_article_text
+
+    clean_text = extract_article_text(text or "")[:6000]
     return RawItem(
         source_id=spec.id,
         external_id=external_id_for(url, guid),
