@@ -146,9 +146,11 @@ class GoogleNewsCollector:
 class GdeltCollector:
     """GDELT DOC 2.0 — free, 65 languages, no key, near-real-time.
 
-    GDELT entries have only a headline, which is fine: the farm's job is to
-    detect that a story is heating up, and the quality gate then pulls the
-    article body from the linked publisher.
+    GDELT entries have only a headline. That used to be a promise nobody kept:
+    this docstring said the quality gate pulls the body from the publisher, and no
+    such step existed, so the composer was handed 90-character headlines and the
+    length gate rejected 20,197 drafts. `s1_sources.enrich.enrich_thin_items` is
+    that step now, and `s1_sources.run` calls it before persisting.
     """
 
     kind = "gdelt"

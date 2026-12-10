@@ -569,6 +569,15 @@ class Settings(BaseSettings):
     quality_stage_budget_s: int = Field(default=600, ge=1, alias="QUALITY_STAGE_BUDGET_S")
     # News drafts with known publication dates are rejected when every attached source is older than this.
     source_max_age_hours: int = Field(default=72, alias="SOURCE_MAX_AGE_HOURS")
+    # --- thin-feed enrichment -----------------------------------------------
+    # A headline-only feed entry carries no article, and the offline composer's
+    # only input is the stored text: median 93 characters on the live base, which
+    # is why 20,197 drafts died on the length gate. When a feed hands us a teaser
+    # below this floor, S1 fetches the linked page once and stores the extracted
+    # body. `SOURCE_ENRICH_MAX_REQUESTS` is the cycle's total allowance, so one
+    # slow publisher cannot stall ingest.
+    source_enrich_min_chars: int = Field(default=200, alias="SOURCE_ENRICH_MIN_CHARS")
+    source_enrich_max_requests: int = Field(default=40, alias="SOURCE_ENRICH_MAX_REQUESTS")
     # Operational alerts: the farm must say out loud when it stops shipping.
     alert_no_publish_hours: int = Field(default=3, alias="ALERT_NO_PUBLISH_HOURS")
     # Warn when scheduled publication or editorial review queues grow beyond these limits.

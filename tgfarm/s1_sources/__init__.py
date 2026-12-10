@@ -28,6 +28,7 @@ from tgfarm.s1_sources.base import (
     find_content_reprint,
 )
 from tgfarm.s1_sources.collectors import FETCHERS, collect_detailed
+from tgfarm.s1_sources.enrich import enrich_thin_items
 
 log = get_logger(__name__)
 
@@ -302,6 +303,25 @@ def _batched(seq, size):
         yield seq[i : i + size]
 
 
+async def _enrich(items: list[RawItem]) -> int:
+    """Give a headline-only item its article body before it is stored.
+
+    Runs inside the S1 stage timer, so the requests it spends show up as S1 time
+    rather than appearing from nowhere in the cycle report. A settings read
+    failure must not stop collection: enrichment is a repair, ingest is the job.
+    """
+    try:
+        settings = get_settings()
+        return await enrich_thin_items(
+            items,
+            min_chars=int(settings.source_enrich_min_chars),
+            max_requests=int(settings.source_enrich_max_requests),
+        )
+    except Exception as exc:  # noqa: BLE001 - enrichment must never stop ingest
+        log.warning("s1: article-body enrichment skipped: %s", exc)
+        return 0
+
+
 async def run(limit: int | None = None) -> int:
     """Full S1 cycle: fetch due sources -> persist -> index."""
     with StageTimer("s1_collect") as timer:
@@ -326,6 +346,7 @@ async def run(limit: int | None = None) -> int:
             skipped_ids = {item.source_id for item in all_items[limit:]}
             skip_success_ids = skipped_ids - selected_ids
 
+        await _enrich(items)
         written, counts = await to_thread(_persist_detailed, items)
         await _record_source_outcomes(
             results,
@@ -345,6 +366,7 @@ async def run_all_sources() -> int:
     specs = [s for s in get_config().sources if s.enabled]
     results = await collect_detailed(FETCHERS, specs)
     items = [item for result in results for item in result.items]
+    await _enrich(items)
     written, counts = await to_thread(_persist_detailed, items)
     await _record_source_outcomes(results, counts)
     return written
