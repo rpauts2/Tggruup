@@ -591,6 +591,18 @@ class _Ollama(_Provider):
         return resp.json()["message"]["content"]
 
 
+def _skip_provider(name: str, reason: str) -> None:
+    """One line per entry that cannot work, instead of a silent hole in the chain.
+
+    A quoted provider in `LLM_PROVIDERS` with no settings behind it used to be
+    built anyway: `compatible` fell back to api.openai.com and reported itself
+    available because an empty host counts as loopback, so a call went to the
+    wrong server and spent the attempt before the next entry was tried. The
+    live farm measured 167,011 offline fallbacks against 24 real calls this way.
+    """
+    log.info("llm provider skipped: %s (%s)", name, reason)
+
+
 class LLMClient:
     def __init__(self) -> None:
         settings = get_settings()
@@ -600,6 +612,9 @@ class LLMClient:
         proxy = settings.llm_proxy
         for name in settings.provider_chain:
             if name == "anthropic":
+                if not settings.anthropic_api_key.strip():
+                    _skip_provider(name, "ANTHROPIC_API_KEY is empty")
+                    continue
                 self._providers.append(
                     _Anthropic(
                         settings.anthropic_api_key,
@@ -609,6 +624,9 @@ class LLMClient:
                     )
                 )
             elif name == "openai":
+                if not settings.openai_api_key.strip():
+                    _skip_provider(name, "OPENAI_API_KEY is empty")
+                    continue
                 self._providers.append(
                     _OpenAI(
                         settings.openai_api_key,
@@ -620,6 +638,14 @@ class LLMClient:
             elif name in ("compatible", "openai_compatible"):
                 # Gemini / Groq / OpenRouter / Together / Fireworks / vLLM — all
                 # of them speak the same protocol and differ only by base URL.
+                # Without one the provider would default to api.openai.com,
+                # which is never what an operator naming `compatible` meant.
+                if not settings.llm_base_url.strip():
+                    _skip_provider(name, "LLM_BASE_URL is empty")
+                    continue
+                if not settings.llm_api_key.strip() and not _is_loopback(settings.llm_base_url):
+                    _skip_provider(name, "LLM_API_KEY is empty and the endpoint is not loopback")
+                    continue
                 self._providers.append(
                     _OpenAI(
                         settings.llm_api_key,
@@ -631,6 +657,9 @@ class LLMClient:
                     )
                 )
             elif name == "longcat":
+                if not settings.longcat_api_key.strip():
+                    _skip_provider(name, "LONGCAT_API_KEY is empty")
+                    continue
                 self._providers.append(
                     _LongCat(
                         settings.longcat_api_key,
@@ -641,6 +670,9 @@ class LLMClient:
                     )
                 )
             elif name in ("opencode", "zen"):
+                if not settings.opencode_zen_token.strip():
+                    _skip_provider(name, "OPENCODE_ZEN_TOKEN is empty")
+                    continue
                 from tgfarm.llm.opencode import OpenCodeZen
 
                 self._providers.append(
@@ -654,17 +686,22 @@ class LLMClient:
             elif name == "compatible2":
                 # Second echelon: an independent gateway. Skipped without a
                 # base URL, so an unused slot costs nothing.
-                if settings.llm2_base_url:
-                    self._providers.append(
-                        _OpenAI(
-                            settings.llm2_api_key,
-                            settings.llm2_model,
-                            timeout,
-                            base_url=settings.llm2_base_url,
-                            name="compatible2",
-                            proxy=proxy,
-                        )
+                if not settings.llm2_base_url.strip():
+                    _skip_provider(name, "LLM2_BASE_URL is empty")
+                    continue
+                if not settings.llm2_api_key.strip() and not _is_loopback(settings.llm2_base_url):
+                    _skip_provider(name, "LLM2_API_KEY is empty and the endpoint is not loopback")
+                    continue
+                self._providers.append(
+                    _OpenAI(
+                        settings.llm2_api_key,
+                        settings.llm2_model,
+                        timeout,
+                        base_url=settings.llm2_base_url,
+                        name="compatible2",
+                        proxy=proxy,
                     )
+                )
             elif name == "ollama":
                 self._providers.append(
                     _Ollama(
