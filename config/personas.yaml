@@ -24,13 +24,17 @@ defaults: &defaults
   cta_policy: never          # never | sometimes | always
   always_cite_sources: true
   max_sources: 3
+  # Редакционный микс по требованию владельца: ~10% новостей, ~90% полезных
+  # форматов (топы, сравнения, гайды-чеклисты, разборы). `news` — приправа, а
+  # не блюдо: лента из одних сводок читается как новостная лента, не как канал.
   angle_weights:
-    news: 0.35
-    analysis: 0.25
-    why_it_matters: 0.15
-    checklist: 0.10
-    comparison: 0.08
-    history: 0.07
+    news: 0.10
+    listicle: 0.25
+    checklist: 0.20
+    comparison: 0.15
+    analysis: 0.15
+    why_it_matters: 0.10
+    history: 0.05
 
 channels:
   # ------------------------------------------------------------------ 1. ДЗЕН
@@ -62,13 +66,13 @@ channels:
                    лол, ржу, ахах, тrolling]
     hashtags: [Дзен, Обзор]
     angle_weights:
-        news: 0.25
-        analysis: 0.20
-        why_it_matters: 0.15
-        checklist: 0.10
-        comparison: 0.10
+        news: 0.10
+        listicle: 0.25
+        checklist: 0.20
+        comparison: 0.15
+        analysis: 0.15
+        why_it_matters: 0.10
         history: 0.05
-        listicle: 0.15
     palette: {bg: "#101014", fg: "#F2F2F5", accent: "#FFCC00", muted: "#77777F"}
     cta: null
 
@@ -99,12 +103,12 @@ channels:
                    ставьте лайк, подписывайтесь, репост, лол, ахах]
     hashtags: [ВК, Обзор, Интересное]
     angle_weights:
-        news: 0.45
-        analysis: 0.10
-        why_it_matters: 0.15
-        checklist: 0.10
-        comparison: 0.05
+        news: 0.10
+        listicle: 0.25
+        checklist: 0.20
+        comparison: 0.15
+        analysis: 0.15
+        why_it_matters: 0.10
         history: 0.05
-        listicle: 0.10
     palette: {bg: "#0E1621", fg: "#EAF1F8", accent: "#4C8DFF", muted: "#6B7A8C"}
     cta: null

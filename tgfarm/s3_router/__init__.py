@@ -513,6 +513,12 @@ async def plan_cluster(cluster_public_id: str, *, rng: random.Random | None = No
             learned_persona = persona
             lw = _best_angle_weights(persona.id)
             if lw:
+                # Owner policy: news is a spice, not the dish — cap its weight at 10%.
+                if "news" in lw:
+                    lw["news"] = min(float(lw["news"]), 0.10)
+                total = sum(float(v) for v in lw.values())
+                if total > 0:
+                    lw = {k: float(v) / total for k, v in lw.items()}
                 import dataclasses
                 learned_persona = dataclasses.replace(persona, angle_weights=lw)
 
@@ -556,6 +562,12 @@ async def plan_cluster(cluster_public_id: str, *, rng: random.Random | None = No
             learned_persona = persona
             lw = _best_angle_weights(persona.id)
             if lw:
+                # Owner policy: news is a spice, not the dish — cap its weight at 10%.
+                if "news" in lw:
+                    lw["news"] = min(float(lw["news"]), 0.10)
+                total = sum(float(v) for v in lw.values())
+                if total > 0:
+                    lw = {k: float(v) / total for k, v in lw.items()}
                 import dataclasses
                 learned_persona = dataclasses.replace(persona, angle_weights=lw)
 
