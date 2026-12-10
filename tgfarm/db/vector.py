@@ -150,14 +150,26 @@ def get_index(dim: int | None = None) -> VectorIndex:
 
 
 def sync_from_db(session, table, limit: int = 200_000) -> int:
-    """Rebuild the index from persisted embeddings."""
+    """Rebuild the index from persisted embeddings.
+
+    The cap must keep the *newest* rows: a plain ``LIMIT`` walks the table in
+    rowid order, so on an archive past the cap the index would hold the oldest
+    history while dedup and clustering are judged against recent items. Rows are
+    read newest-first under the cap and inserted oldest-first, so key order in
+    the index stays chronological.
+    """
     from sqlalchemy import select
 
     index = get_index()
     index.clear()
-    stmt = select(table.id, table.embedding).where(table.embedding.isnot(None)).limit(limit)
+    stmt = (
+        select(table.id, table.embedding)
+        .where(table.embedding.isnot(None))
+        .order_by(table.id.desc())
+        .limit(limit)
+    )
     count = 0
-    for row_id, blob in session.execute(stmt):
+    for row_id, blob in reversed(list(session.execute(stmt))):
         vec = unpack(blob)
         if vec is not None:
             index.add(int(row_id), vec)
