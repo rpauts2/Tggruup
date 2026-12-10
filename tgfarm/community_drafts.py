@@ -38,6 +38,14 @@ PLATFORMS = {
         "max_images": 3,
         "max_image_bytes": 10 * 1024 * 1024,
     },
+    "habr": {
+        "name": "Хабр",
+        "origin": "https://habr.com",
+        "start_url": "https://habr.com/ru/",
+        "hosts": {"habr.com", "www.habr.com"},
+        "max_images": 1,
+        "max_image_bytes": 10 * 1024 * 1024,
+    },
 }
 _DRAFT_STATE = "community_drafts.json"
 _STATE_LOCK = threading.RLock()
@@ -128,6 +136,8 @@ def _safe_target_url(platform_id: str, value: str | None) -> str | None:
     path = parsed.path.rstrip("/")
     if platform_id == "pikabu":
         valid = bool(re.fullmatch(r"/community/[A-Za-z0-9_-]{2,80}", path))
+    elif platform_id == "habr":
+        valid = bool(re.fullmatch(r"/ru/hubs/[a-z0-9_-]{2,50}", path))
     else:
         valid = bool(
             re.fullmatch(r"/[A-Za-z0-9_-]{1,50}", path)
@@ -253,9 +263,9 @@ async def _first_visible(page, selectors: tuple[str, ...], *, last: bool = False
 
 
 async def _click_editor_entry(page, platform_id: str) -> None:
-    if platform_id == "vc_ru":
+    if platform_id in {"vc_ru", "habr"}:
         names = (re.compile(r"^\s*Написать\s*$", re.I),)
-        fallbacks = ('a[href="/editor"]', 'a[href^="/editor"]')
+        fallbacks = ('a[href="/editor"]', 'a[href^="/editor"]', 'a[href*="/ru/editor"]')
     else:
         names = (re.compile(r"Добавить пост", re.I), re.compile(r"Создать пост", re.I))
         fallbacks = (
@@ -285,7 +295,7 @@ async def _click_editor_entry(page, platform_id: str) -> None:
                 return
         except Exception:  # noqa: BLE001 - next candidate
             continue
-    label = "«Написать»" if platform_id == "vc_ru" else "«Добавить пост»"
+    label = "«Написать»" if platform_id in {"vc_ru", "habr"} else "«Добавить пост»"
     raise CommunityDraftError(
         f"Не нашёл кнопку {label}. Проверь вход в аккаунт и открой редактор "
         "вручную, затем повтори подготовку."
@@ -1581,6 +1591,445 @@ async def publish_vc_ru(
             "target_url": target_url, "target_name": target_name,
             "policy_assessment": verdict,
             "detail": "Статья опубликована на vc.ru после перечитки правил; URL статьи подтверждён.",
+        }
+    finally:
+        lock.release()
+
+
+# ---------------------------------------------------------------------------
+# Habr gated browser publisher (Wave C)
+# ---------------------------------------------------------------------------
+# Mirrors the vc.ru safety contract. Habr stays manual_upload and HabrAdapter is
+# NOT registered until the editor selectors are live-verified (operator gate):
+# the hub/tag pickers, the WYSIWYG body and the karma/sandbox eligibility below
+# are grounded in docs/PLATFORM_POSTING_RESEARCH.md but are NOT exercised
+# offline. Only the pure gates (URL proof, 24h rate limit, hub/tag validation,
+# duplicate protection, rules-proof gating) are covered by tests.
+
+
+def _habr_article_url(url: str) -> str | None:
+    """Return the URL only when it is a published habr article, not the editor.
+
+    A published article lives at ``habr.com/ru/articles/<id>/`` or, for a company
+    blog, ``habr.com/ru/companies/<alias>/articles/<id>/``. The editor, hub pages
+    and the article list never match, so this is the honest success signal: the
+    publish button alone is not proof of publication.
+    """
+    parsed = urlparse(str(url or ""))
+    if parsed.scheme != "https" or parsed.hostname not in {"habr.com", "www.habr.com"}:
+        return None
+    if parsed.query or parsed.fragment:
+        return None
+    parts = [part for part in parsed.path.split("/") if part]
+    if len(parts) == 3 and parts[0] == "ru" and parts[1] == "articles" and re.fullmatch(r"\d+", parts[2]):
+        return str(url)
+    if (
+        len(parts) == 5
+        and parts[0] == "ru"
+        and parts[1] == "companies"
+        and parts[3] == "articles"
+        and re.fullmatch(r"\d+", parts[4])
+    ):
+        return str(url)
+    return None
+
+
+def _habr_rate_limited(state: dict[str, Any], *, now: datetime | None = None) -> bool:
+    """Habr allows at most 3 materials per 24h; the 4th must wait a full day.
+
+    Counts only this platform's confirmed publications inside the trailing 24h
+    window. An ambiguous (submitting/unknown) entry is not a publication and is
+    handled by the duplicate guard instead, never silently counted as capacity.
+    """
+    moment = now or datetime.now(UTC)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    window = moment - timedelta(hours=24)
+    recent = 0
+    for key, entry in state.items():
+        if not str(key).startswith("habr:") or not isinstance(entry, dict):
+            continue
+        if entry.get("status") != "published":
+            continue
+        try:
+            created = datetime.fromisoformat(str(entry.get("created_at") or ""))
+        except ValueError:
+            continue
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=UTC)
+        if created >= window:
+            recent += 1
+    return recent >= 3
+
+
+def _valid_habr_hubs(values: list[str] | tuple[str, ...]) -> list[str]:
+    """Normalise hub aliases: lowercase, unique, canonical, at most five."""
+    selected: list[str] = []
+    seen: set[str] = set()
+    for value in values or []:
+        alias = str(value or "").strip().lower()
+        if not re.fullmatch(r"[a-z0-9_-]{1,50}", alias) or alias in seen:
+            continue
+        seen.add(alias)
+        selected.append(alias)
+        if len(selected) == 5:
+            break
+    return selected
+
+
+def _valid_habr_tags(values: list[str] | tuple[str, ...]) -> list[str]:
+    """Normalise tags: drop a leading '#', collapse whitespace, dedup case-insensitively."""
+    selected: list[str] = []
+    seen: set[str] = set()
+    for value in values or []:
+        tag = re.sub(r"\s+", " ", str(value or "").strip().lstrip("#")).strip()
+        key = tag.casefold()
+        if not tag or key in seen:
+            continue
+        seen.add(key)
+        selected.append(tag)
+    return selected
+
+
+async def _fill_habr_tokens(page, values: list[str], *, kind: str) -> None:
+    """Fill habr's hub/tag token picker. Selectors are live-unverified.
+
+    Habr renders hubs and tags as autocomplete token fields: type a value, then
+    pick the matching option. TgFarm never guesses a hub that the picker does not
+    offer — an unresolvable value stops the draft instead of being dropped.
+    """
+    label = "хаб" if kind == "hub" else "тег"
+    field = await _first_visible(page, (
+        f'input[placeholder*="{label}" i]',
+        f'input[aria-label*="{label}" i]',
+        f'[contenteditable="true"][data-placeholder*="{label}" i]',
+        f'input[name*="{kind}" i]',
+    ))
+    if field is None:
+        raise CommunityDraftError(
+            f"Хабр: не удалось найти поле «{label}». Черновик не отмечен как подготовленный."
+        )
+    for value in values:
+        try:
+            await field.fill(value, timeout=8_000)
+            await page.wait_for_timeout(700)
+            option = page.get_by_role("option", name=re.compile(re.escape(value), re.I))
+            if not await option.count():
+                option = page.locator(
+                    f'[role="option"]:has-text("{value}"), li:has-text("{value}")'
+                )
+            if not await option.count():
+                raise CommunityDraftError(
+                    f"Хабр: редактор не предложил {label} «{value}». Не подставляю несуществующий {label}."
+                )
+            await option.first.click(timeout=8_000)
+            await page.wait_for_timeout(400)
+        except CommunityDraftError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - picker varies by editor version
+            raise CommunityDraftError(
+                f"Хабр: не удалось выбрать {label} «{value}» ({type(exc).__name__})."
+            ) from exc
+
+
+async def _fill_habr_editor(page, title: str, body: str, hubs: list[str], tags: list[str]) -> None:
+    """Fill the habr editor: title, WYSIWYG/markdown body, then hubs and tags.
+
+    Live-unverified: the body field and the hub/tag pickers require a real editor
+    session. A missing field stops the draft; nothing is marked ready partially.
+    """
+    await _fill_editor_fields(page, "habr", title, body)
+    await _fill_habr_tokens(page, hubs, kind="hub")
+    await _fill_habr_tokens(page, tags, kind="tag")
+
+
+async def publish_habr(
+    post_public_id: str,
+    *,
+    title: str,
+    body: str,
+    hubs: list[str] | tuple[str, ...] | None = None,
+    tags: list[str] | tuple[str, ...] | None = None,
+) -> dict[str, Any]:
+    """Publish one habr article through the owner's verified browser session.
+
+    Mirrors the vc.ru/Pikabu safety contract: a stored rules proof must authorise
+    the destination, duplicates are refused, the 24h/3-material rate limit is
+    enforced, an ambiguous submit is never retried, and success is confirmed by
+    the published article URL rather than by the button click. Habr additionally
+    requires 1–5 hubs and tags. The editor selectors still require live
+    verification before unattended publication (operator gate); until then habr
+    stays manual_upload and HabrAdapter is not registered.
+    """
+    from tgfarm.browser_auth import _launch_context, browser_session_status
+    from tgfarm.community_targets import (
+        check_destination_rules_proof,
+        recommend_community_target,
+    )
+
+    post_public_id = str(post_public_id or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{3,40}", post_public_id):
+        raise CommunityDraftError("Некорректный идентификатор поста Хабр.")
+    title = _clean_markup_text(title)
+    body = _clean_markup_text(body)
+    if not 2 <= len(title) <= 140:
+        raise CommunityDraftError("Заголовок Хабр должен содержать от 2 до 140 символов.")
+    if not body or len(body) > 100_000:
+        raise CommunityDraftError("Текст Хабр пустой или превышает 100 000 символов.")
+    selected_hubs = _valid_habr_hubs(hubs or [])
+    selected_tags = _valid_habr_tags(tags or [])
+    if not selected_hubs:
+        raise CommunityDraftError(
+            "Для публикации на Хабр нужен хотя бы один существующий хаб (от 1 до 5)."
+        )
+    if not selected_tags:
+        raise CommunityDraftError("Для публикации на Хабр нужен хотя бы один тег.")
+
+    plan = await recommend_community_target("habr", post_public_id)
+    candidate = None
+    for item in plan.get("candidates", []):
+        if not isinstance(item, dict) or not item.get("recommended"):
+            continue
+        if item.get("blockers") or not item.get("rules_available"):
+            continue
+        candidate = item
+        break
+    if candidate is None:
+        return {
+            "ok": False, "status": "skipped",
+            "detail": "Не найдено хаба Хабр с прочитанными правилами без блокировок. Публикация пропущена.",
+        }
+    target_url = _safe_target_url("habr", str(candidate.get("url") or ""))
+    target_name = str(candidate.get("name") or candidate.get("title") or "").strip()[:120]
+    if not target_url or not target_name:
+        raise CommunityDraftError("Не удалось подтвердить хаб Хабр.")
+
+    key = f"habr:{post_public_id}"
+    fingerprint = _fingerprint("habr", title, body, [])
+    state = _read_state()
+    previous = state.get(key) if isinstance(state.get(key), dict) else {}
+    if previous and previous.get("fingerprint") == fingerprint:
+        status = str(previous.get("status") or "")
+        if status == "published":
+            return {
+                "ok": True, "status": "published", "url": previous.get("url"),
+                "target_name": target_name, "detail": "Статья уже опубликована на Хабр.",
+            }
+        if status in {"submitting", "unknown"}:
+            return {
+                "ok": False, "status": status, "url": previous.get("url"),
+                "detail": (
+                    "Результат предыдущей отправки Хабр неоднозначен; "
+                    "повтор не выполнялся во избежание дубля."
+                ),
+            }
+    if previous and previous.get("status") == "published":
+        raise CommunityDraftError(
+            "Для этого материала уже есть опубликованная статья Хабр. "
+            "Новую версию автоматически не дублирую; измени материал или отмени прежнюю публикацию."
+        )
+    if previous and previous.get("status") in {"submitting", "unknown"}:
+        raise CommunityDraftError(
+            "Предыдущая отправка Хабр имеет неоднозначный результат; повтор заблокирован."
+        )
+    if _habr_rate_limited(state):
+        return {
+            "ok": False, "status": "skipped",
+            "detail": (
+                "Хабр ограничивает публикации: не более 3 материалов за 24 часа. "
+                "Лимит достигнут; следующая публикация возможна не ранее чем через 24 часа "
+                "после последней. Публикация пропущена."
+            ),
+        }
+
+    rules_source = str(plan.get("rules_source") or "")
+    rules_proof = await asyncio.to_thread(
+        check_destination_rules_proof, "habr", candidate, rules_source=rules_source,
+    )
+    verdict = plan.get("policy_verdict") or {}
+    if not verdict.get("allow_publish"):
+        return {
+            "ok": False, "status": "skipped",
+            "detail": (
+                "Публикация на Хабр пропущена: правила хаба не подтверждены "
+                f"({verdict.get('reason') or 'unknown'})."
+            ),
+            "policy_verdict": verdict,
+        }
+    if not rules_proof.get("publishable"):
+        rejection = rules_proof.get("rejection") or {}
+        return {
+            "ok": False, "status": "skipped",
+            "detail": (
+                "Публикация на Хабр пропущена: проверка правил не подтверждена сохранённым снимком "
+                f"({rejection.get('reason_code') or 'unknown'}: "
+                f"{rejection.get('reason') or 'нет подробности'})."
+            ),
+            "policy_verdict": verdict,
+            "rules_proof": rules_proof,
+            "rejected": [rejection] if rejection else [],
+        }
+    policy_state = {"policy_assessment": verdict, "rules_proof": rules_proof}
+
+    lock = _LOCKS["habr"]
+    if not lock.acquire(blocking=False):
+        raise CommunityDraftError("Браузер Хабр уже используется другой операцией.")
+    try:
+        session = browser_session_status("habr")
+        if not session.get("verified") or not session.get("profile_saved"):
+            raise CommunityDraftError("Сначала подключи и проверь авторизованный профиль Хабр.")
+        try:
+            from playwright.async_api import async_playwright
+        except ImportError as exc:
+            raise CommunityDraftError(
+                "Браузерная автоматизация Хабр недоступна: не установлен playwright "
+                '(pip install -e ".[dzen]").'
+            ) from exc
+        profile = get_settings().data_root() / "platform_profiles" / "habr"
+        _write_state_entry(key, {
+            "platform": "habr", "post_public_id": post_public_id, "fingerprint": fingerprint,
+            "status": "preparing", "created_at": datetime.now(UTC).isoformat(),
+            "target_url": target_url, "target_name": target_name,
+            "hubs": selected_hubs, "tags": selected_tags, **policy_state,
+        })
+        submitted = False
+        context = None
+        try:
+            async with async_playwright() as playwright:
+                context = await _launch_context(playwright, profile)
+                pages = [page for page in context.pages if not page.is_closed()]
+                page = pages[0] if pages else await context.new_page()
+                existing_url = str(previous.get("url") or "")
+                if existing_url and _safe_editor_url("habr", existing_url):
+                    await page.goto(existing_url, wait_until="domcontentloaded", timeout=60_000)
+                else:
+                    await page.goto(target_url, wait_until="domcontentloaded", timeout=60_000)
+                    await _click_editor_entry(page, "habr")
+                if not _safe_editor_url("habr", page.url):
+                    raise CommunityDraftError("Хабр не открыл редактор в сохранённом профиле.")
+
+                body_text = (await page.locator("body").inner_text()).casefold()
+                if re.search(r"войдите|авторизуйтесь|необходимо войти", body_text):
+                    raise CommunityDraftError("Сессия Хабр закончилась. Повторно войди в браузере.")
+                if re.search(r"captcha|подтвердите,?\s*что вы не робот", body_text):
+                    raise CommunityDraftError(
+                        "Хабр запросил проверку человека. Автоматическая отправка остановлена."
+                    )
+                if re.search(r"песочниц|недостаточно кармы|карма.*ограничен", body_text):
+                    raise CommunityDraftError(
+                        "Хабр ограничивает публикацию (песочница/карма). Автоматическая отправка "
+                        "остановлена; проверь eligibility аккаунта вручную."
+                    )
+
+                await _fill_habr_editor(page, title, body, selected_hubs, selected_tags)
+                images = _image_candidates(_load_post(post_public_id).get("media", []), "habr")
+                if images:
+                    await _upload_images(page, "habr", images)
+                await page.wait_for_timeout(12_000)
+
+                latest_proof = await asyncio.to_thread(
+                    check_destination_rules_proof, "habr", candidate, rules_source=rules_source,
+                )
+                if not latest_proof.get("publishable"):
+                    raise CommunityDraftError(
+                        "Хабр: финальная перечитка правил остановила публикацию."
+                    )
+                policy_state = {"policy_assessment": verdict, "rules_proof": latest_proof}
+
+                publish_action = page.get_by_role("button", name=re.compile(r"^опубликовать$", re.I))
+                if not await publish_action.count() or not await publish_action.last.is_visible():
+                    raise CommunityDraftError("Хабр не показал кнопку «Опубликовать» в редакторе.")
+                _write_state_entry(key, {
+                    "platform": "habr", "post_public_id": post_public_id, "fingerprint": fingerprint,
+                    "status": "submitting", "created_at": datetime.now(UTC).isoformat(),
+                    "target_url": target_url, "target_name": target_name,
+                    "hubs": selected_hubs, "tags": selected_tags,
+                    "draft_url": page.url if _safe_editor_url("habr", page.url) else "",
+                    **policy_state,
+                })
+                submitted = True
+                await publish_action.last.click(timeout=12_000)
+                await page.wait_for_timeout(2_500)
+                confirm = page.get_by_role("button", name=re.compile(r"^(опубликовать|подтвердить)$", re.I))
+                if (
+                    await confirm.count()
+                    and await confirm.last.is_visible()
+                    and _habr_article_url(page.url) is None
+                ):
+                    await confirm.last.click(timeout=8_000)
+                    await page.wait_for_timeout(2_500)
+
+                result_url = _habr_article_url(page.url)
+                if result_url is None:
+                    alert_text = ""
+                    for selector in ("[role='alert']", "[class*='toast']", "[class*='notification']"):
+                        locator = page.locator(selector)
+                        if await locator.count():
+                            try:
+                                alert_text += "\n" + "\n".join(await locator.all_inner_texts())
+                            except Exception:
+                                continue
+                    if re.search(
+                        r"не удалось|произошла ошибка|исправьте ошиб|ошибка публикации", alert_text, re.I
+                    ):
+                        submitted = False
+                        raise CommunityDraftError("Хабр отклонил публикацию статьи.")
+                    _write_state_entry(key, {
+                        "platform": "habr", "post_public_id": post_public_id, "fingerprint": fingerprint,
+                        "status": "unknown", "created_at": datetime.now(UTC).isoformat(),
+                        "target_url": target_url, "target_name": target_name,
+                        "hubs": selected_hubs, "tags": selected_tags,
+                        "draft_url": page.url if _safe_editor_url("habr", page.url) else "",
+                        **policy_state,
+                    })
+                    return {
+                        "ok": False, "status": "unknown", "url": None,
+                        "detail": (
+                            "Кнопка публикации нажата, но Хабр не показал URL статьи. "
+                            "Повтор заблокирован для защиты от дубля."
+                        ),
+                    }
+        except Exception as exc:
+            if submitted:
+                _write_state_entry(key, {
+                    "platform": "habr", "post_public_id": post_public_id, "fingerprint": fingerprint,
+                    "status": "unknown", "created_at": datetime.now(UTC).isoformat(),
+                    "target_url": target_url, "target_name": target_name, "draft_url": "",
+                    **policy_state,
+                })
+                return {
+                    "ok": False, "status": "unknown", "url": None,
+                    "detail": (
+                        f"После отправки Хабр возникла неоднозначная ошибка ({type(exc).__name__}); "
+                        "автоматический повтор заблокирован."
+                    ),
+                }
+            _write_state_entry(key, {
+                "platform": "habr", "post_public_id": post_public_id, "fingerprint": fingerprint,
+                "status": "failed", "created_at": datetime.now(UTC).isoformat(),
+                "target_url": target_url, "target_name": target_name, "error": str(exc)[:300],
+                **policy_state,
+            })
+            if isinstance(exc, CommunityDraftError):
+                raise
+            raise CommunityDraftError(
+                f"Не удалось опубликовать статью Хабр ({type(exc).__name__})."
+            ) from exc
+        finally:
+            if context is not None:
+                await context.close()
+
+        _write_state_entry(key, {
+            "platform": "habr", "post_public_id": post_public_id, "fingerprint": fingerprint,
+            "status": "published", "created_at": datetime.now(UTC).isoformat(),
+            "target_url": target_url, "target_name": target_name, "url": result_url,
+            "hubs": selected_hubs, "tags": selected_tags, **policy_state,
+        })
+        return {
+            "ok": True, "status": "published", "url": result_url,
+            "target_url": target_url, "target_name": target_name,
+            "policy_assessment": verdict,
+            "detail": "Статья опубликована на Хабр после перечитки правил; URL статьи подтверждён.",
         }
     finally:
         lock.release()

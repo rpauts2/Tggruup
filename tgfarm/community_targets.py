@@ -26,10 +26,13 @@ PIKABU_DIRECTORY = "https://pikabu.ru/communities/all"
 PIKABU_RULES = "https://pikabu.ru/information/rules"
 VC_DIRECTORY = "https://vc.ru/support"
 VC_RULES = "https://vc.ru/rules"
+HABR_DIRECTORY = "https://habr.com/ru/hubs/"
+HABR_RULES = "https://habr.com/ru/docs/help/publications/"
 USER_AGENT = "Mozilla/5.0 (compatible; TgFarmEditorial/1.0)"
 MIN_SCORE = 28
 MAX_PIKABU = 24
 MAX_VC = 10
+MAX_HABR = 10
 
 #: How much rule text one candidate keeps for the panel and the editorial context.
 #: It is page content, so it is stored only in the inert form (see CommunityPolicy).
@@ -109,13 +112,14 @@ async def _fetch(url: str) -> dict[str, Any]:
     import httpx
 
     parsed = urlparse(url)
-    if parsed.scheme != "https" or parsed.hostname not in {"pikabu.ru", "www.pikabu.ru", "vc.ru", "www.vc.ru"}:
-        raise ValueError("Unexpected destination host.")
-    expected_hosts = (
-        {"pikabu.ru", "www.pikabu.ru"}
-        if parsed.hostname in {"pikabu.ru", "www.pikabu.ru"}
-        else {"vc.ru", "www.vc.ru"}
+    host_groups = (
+        {"pikabu.ru", "www.pikabu.ru"},
+        {"vc.ru", "www.vc.ru"},
+        {"habr.com", "www.habr.com"},
     )
+    expected_hosts = next((group for group in host_groups if parsed.hostname in group), None)
+    if parsed.scheme != "https" or expected_hosts is None:
+        raise ValueError("Unexpected destination host.")
     async with httpx.AsyncClient(
         timeout=18.0,
         follow_redirects=True,
@@ -146,7 +150,7 @@ def _target_editorial_brief(
     warnings = list(dict.fromkeys(str(x) for x in target.get("risks", []) if str(x).strip()))
     matches = list(dict.fromkeys(str(x) for x in target.get("matches", []) if str(x).strip()))
     tags = list(dict.fromkeys(str(x) for x in target.get("suggested_tags", []) if str(x).strip()))
-    platform_name = "Пикабу" if platform_id == "pikabu" else "vc.ru"
+    platform_name = {"pikabu": "Пикабу", "habr": "Хабр"}.get(platform_id, "vc.ru")
     destination = str(target.get("name") or target.get("title") or platform_name)
     constraints = [line.strip() for line in re.split(r"[\n.!?]+", rules) if line.strip()][:8]
     return {
@@ -641,6 +645,162 @@ async def _vc(post: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _habr_links(page: dict[str, Any]) -> list[tuple[str, str]]:
+    result: dict[str, str] = {}
+    for href, label in page["links"]:
+        absolute = urljoin(page["url"], href)
+        parsed = urlparse(absolute)
+        path = parsed.path.rstrip("/")
+        if parsed.scheme != "https" or parsed.hostname not in {"habr.com", "www.habr.com"}:
+            continue
+        if not re.fullmatch(r"/ru/hubs/[a-z0-9_-]{2,50}", path) or len(label.strip()) < 2:
+            continue
+        result.setdefault(path, label.strip())
+    return list(result.items())
+
+
+def _habr_risks(post: dict[str, Any], rules_text: str = "") -> list[str]:
+    content = normalize(f"{post['title']}\n{post['body']}")
+    published_rules = normalize(rules_text or "")
+    risks = []
+    if any(word in content for word in ("промокод", "купи", "закажи", "скидка", "наш продукт", "наш сервис")):
+        risks.append(
+            "Материал может быть воспринят как реклама; на Хабр реклама и самопродвижение ограничены."
+        )
+    if any(word in published_rules for word in ("реклам", "пиар", "коммерческ", "ограничен")):
+        risks.append("В текущих правилах есть отдельные ограничения для рекламных/пиар-публикаций.")
+    return list(dict.fromkeys(risks))
+
+
+def _habr_rule_assessment(
+    post: dict[str, Any],
+    global_rules: str,
+    hub_rules: str,
+) -> tuple[list[str], list[str]]:
+    """Separate review warnings from explicit hub-policy blockers."""
+    warnings = _habr_risks(post, global_rules)
+    blockers: list[str] = []
+    if not hub_rules:
+        blockers.append(
+            "Не удалось прочитать правила выбранного хаба Хабр; автоматический выбор этого хаба запрещён."
+        )
+    policy_text = normalize(f"{global_rules}\n{hub_rules}")
+    content = normalize(f"{post['title']}\n{post['body']}")
+    promotion_bans = (
+        "реклама запрещена", "запрещена реклама", "самореклама запрещена",
+        "запрещено самопродвижение", "самопродвижение запрещено", "не допускается реклама",
+        "реклама не допускается", "рекламные публикации запрещены", "пиар запрещён", "запрещён пиар",
+    )
+    promotional_signals = (
+        "купи", "купить", "покупайте", "закажи", "заказать", "оформить заказ", "промокод",
+        "скидка", "оставьте заявку", "запишитесь", "регистрируйтесь", "переходите на сайт",
+        "наш сервис доступен", "наш продукт доступен",
+    )
+    has_promotion = any(signal in content for signal in promotional_signals)
+    has_promotion_ban = any(rule in policy_text for rule in promotion_bans)
+    if has_promotion and has_promotion_ban:
+        blockers.append(
+            "В общих правилах или правилах этого хаба найден прямой запрет рекламы/самопродвижения, "
+            "а текст содержит призыв к покупке или заказу."
+        )
+    return list(dict.fromkeys(warnings)), list(dict.fromkeys(blockers))
+
+
+async def _habr(post: dict[str, Any]) -> dict[str, Any]:
+    from tgfarm.community_drafts import CommunityDraftError
+
+    directory_result, rules_result = await asyncio.gather(
+        _fetch(HABR_DIRECTORY), _fetch(HABR_RULES), return_exceptions=True
+    )
+    if isinstance(directory_result, Exception):
+        raise CommunityDraftError(
+            f"Не удалось получить список хабов Хабр ({type(directory_result).__name__})."
+        )
+    directory = directory_result
+    rules_text = rules_result.get("text", "") if isinstance(rules_result, dict) else ""
+    hubs = _habr_links(directory)
+    if not hubs:
+        raise CommunityDraftError("Не удалось прочитать актуальный каталог хабов Хабр. Ничего не угадываю.")
+    post_text = f"{post['title']}\n{post['body']}"
+    first = sorted(
+        ((_score(post_text, label)[0], path, label) for path, label in hubs),
+        reverse=True,
+    )[:MAX_HABR]
+    semaphore = asyncio.Semaphore(4)
+
+    async def read_hub(initial: int, path: str, label: str) -> dict[str, Any] | None:
+        url = urljoin("https://habr.com", path)
+        async with semaphore:
+            try:
+                page = await _fetch(url)
+            except Exception:
+                return None
+        description = page["description"] or page["text"][:1000]
+        hub_rules = _rules(page["chunks"], page["text"])
+        score, matches = _score(post_text, f"{label}\n{page['title']}\n{description}\n{hub_rules}")
+        risks, blockers = _habr_rule_assessment(post, rules_text, hub_rules)
+        if not rules_text:
+            risks.append(
+                "Не удалось прочитать общие правила публикаций Хабр. "
+                "Автоматическая рекомендация заблокирована."
+            )
+        blended = max(0, min(100, round(score * .82 + initial * .18)))
+        recommended = bool(rules_text) and bool(hub_rules) and not blockers and score >= MIN_SCORE
+        return {
+            "target_type": "hub",
+            "name": label,
+            "slug": path.rsplit("/", 1)[-1],
+            "path": path,
+            "title": page["title"] or label,
+            "url": url,
+            "description": inert_external_text(description, 1000),
+            "rules": inert_external_text(hub_rules, RULES_PAGE_LIMIT),
+            "topic_rules_available": bool(hub_rules),
+            "global_rules_available": bool(rules_text),
+            "score": blended,
+            "matches": matches,
+            "risks": list(dict.fromkeys(risks)),
+            "blockers": blockers,
+            "rules_available": bool(rules_text),
+            "recommended": recommended,
+            "editorial_brief": _target_editorial_brief("habr", post, {
+                "name": label, "score": blended, "matches": matches, "rules": hub_rules,
+                "risks": risks, "blockers": blockers, "recommended": recommended,
+            }),
+        }
+
+    candidates = [
+        item for item in await asyncio.gather(*(
+            read_hub(initial, path, label)
+            for initial, path, label in first
+        ))
+        if item is not None
+    ]
+    candidates.sort(key=lambda x: (x["recommended"], x["score"], x["name"]), reverse=True)
+    best = next((item for item in candidates if item["recommended"]), None)
+    return {
+        "platform": "habr",
+        "post_public_id": post["public_id"],
+        "selected": best,
+        "candidates": candidates[:5],
+        "general_notes": [
+            "Хаб выбран по актуальному каталогу и описанию самого хаба.",
+            "Общие правила публикаций Хабр перечитаны перед подбором; "
+            "в отдельных хабах действуют дополнительные требования модерации.",
+            "Для публикации нужны 1–5 хабов и теги; новички с низкой кармой попадают в Песочницу.",
+            "Не более 3 материалов за 24 часа; реклама и самопродвижение ограничены.",
+            "TgFarm не может определить карму/eligibility аккаунта по одной сессии.",
+        ],
+        "rules_source": HABR_RULES,
+        "auto_publish_supported": False,
+        "detail": (
+            f"Рекомендуемый хаб: {best['name']} ({best['score']}/100)."
+            if best else
+            "Ни один актуальный хаб не набрал достаточного совпадения. Не назначаю хаб автоматически."
+        ),
+    }
+
+
 #: The one shape a stored vc.ru topic id is allowed to have: the canonical section
 #: path the selector wrote (`_vc` stores `path.lstrip("/")`, e.g. `finance`). The
 #: rules watch rebuilds the page URL from this and from nothing else, so a stored
@@ -763,14 +923,15 @@ async def recommend_community_target(platform_id: str, post_public_id: str) -> d
     from tgfarm.community_policy import gate_plan
 
     platform_id = str(platform_id or "").strip().lower()
-    if platform_id not in {"vc_ru", "pikabu"}:
-        raise CommunityDraftError("Подбор места доступен только для vc.ru и Пикабу.")
+    if platform_id not in {"vc_ru", "pikabu", "habr"}:
+        raise CommunityDraftError("Подбор места доступен только для vc.ru, Пикабу и Хабр.")
     if not re.fullmatch(r"[A-Za-z0-9_-]{3,40}", str(post_public_id or "")):
         raise CommunityDraftError("Некорректный идентификатор поста.")
     post = await asyncio.to_thread(_load_post, post_public_id)
     if not post.get("title") or not post.get("body"):
         raise CommunityDraftError("У поста нет заголовка или текста для тематического подбора.")
-    plan = await (_vc(post) if platform_id == "vc_ru" else _pikabu(post))
+    builders = {"vc_ru": _vc, "pikabu": _pikabu, "habr": _habr}
+    plan = await builders[platform_id](post)
     # One auditable contract for every destination: the panel and the publish
     # gate read the same verdict instead of re-deriving freshness themselves.
     # ``record=True`` puts the check in ``community_policy_snapshots``: this is the
