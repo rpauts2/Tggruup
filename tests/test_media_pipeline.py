@@ -176,9 +176,32 @@ def test_media_survives_the_round_trip_to_the_database():
 
 def test_s11_accepts_a_bare_orm_row():
     """fetch_video_for is called with an ORM row, not the pydantic model, so it
-    must not assume pydantic attribute behaviour."""
+    must not assume pydantic attribute behaviour.
+
+    The row is seeded here rather than borrowed from the round-trip test above:
+    this file is also run with `-k` filters, and a test that silently depends on
+    a sibling's leftovers either fails alone or, worse, passes alone for the
+    wrong reason.
+    """
+    external_id = "ext-bare-orm"
     with session_scope() as session:
-        row = session.query(RawItemRow).filter_by(external_id="ext-1").one()
+        session.query(RawItemRow).filter_by(external_id=external_id).delete()
+        session.add(
+            RawItemRow(
+                source_id="s1",
+                external_id=external_id,
+                url="https://a.invalid/2",
+                title="Материал без видео",
+                text="",
+                lang="ru",
+                niche_hint=[],
+                source_weight=1.0,
+                media_links=["https://a.invalid/v.mp4"],
+                media_kind="video",
+            )
+        )
+    with session_scope() as session:
+        row = session.query(RawItemRow).filter_by(external_id=external_id).one()
         assert getattr(row, "media_links", None) == ["https://a.invalid/v.mp4"]
         assert getattr(row, "text", "") == ""
 
