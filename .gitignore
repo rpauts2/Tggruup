@@ -52,3 +52,16 @@ farm_serve*.log
 
 # --- build stamp (a build fact written by packaging/stamp_build_info.py, never source)
 /tgfarm/build_identity.json
+
+# --- agent session scratch (cards, suite dumps, worktrees) -------------------
+.qoder/
+derived/
+# Windows `> nul` accidents: a zero-byte file named nul in the repo root
+/nul
+
+# --- build / run scratch dumps at the root -----------------------------------
+# Unanchored *.txt would hide fixtures, so only the root is covered.
+/*.txt
+/build_err*.txt
+/build_out*.txt
+/pentest_*.md
