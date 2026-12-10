@@ -547,8 +547,24 @@ async def run(post_public_ids: list[str]) -> dict[str, int]:
     return {"rendered": rendered, "generated": generated, "inline": inline}
 
 
+#: Angles whose whole point is a curated set (a top, a comparison, a how-to).
+#: A text-on-a-stick figure reads as filler for these; the owner asked for a
+#: real illustration. Kept separate from the length rule below so a short
+#: VK listicle and a long Dzen one get the same treatment.
+_ART_FIRST_ANGLES = frozenset({"listicle", "comparison", "checklist"})
+
+
 def _wants_generated_art(draft) -> bool:
-    """Illustration earns its keep on long posts, not on one-line flashes."""
+    """Illustration earns its keep on long posts and on every curated format.
+
+    The old rule was length alone: a 900-character floor. That silently denied
+    every short VK post (the channel runs 350-900) an illustration, so the whole
+    wall shipped Pillow text-plates — exactly the "news as text on a photo" the
+    owner rejected. The top-angles now always ask for art; the length rule stays
+    for news/history, where a one-line flash genuinely is not worth an image.
+    """
+    if getattr(draft, "angle", "") in _ART_FIRST_ANGLES:
+        return True
     return len(draft.body) > 900 or getattr(draft, "angle", "") == "article"
 
 

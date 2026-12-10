@@ -357,12 +357,17 @@ def _load_posts(post_public_ids: list[str]) -> tuple[list[dict], dict[int, list[
         ).all():
             if path and Path(path).exists():
                 with_inline[post_id] = with_inline.get(post_id, 0) + 1
+        # A lead photograph helps both primary platforms: Dzen embeds it inline
+        # in the article, and VK posts it as the wall image (see
+        # `s7_publish._primary_vk_image`, which now prefers an `article_image`
+        # row over the rendered cover). The Telegram crosspost path keeps its
+        # own cover and is deliberately left out.
         wanted = [
             post
             for post in posts
             if with_inline.get(post["id"], 0) < MAX_INLINE_IMAGES
             and (persona := config.persona(post["channel_id"])) is not None
-            and persona.platform == "dzen"
+            and persona.platform in ("dzen", "vk")
             and persona.enabled
         ]
         if not wanted:

@@ -768,10 +768,28 @@ def _llm_recently_working(minutes: int = 90) -> bool:
 
 
 def _primary_vk_image(post_id: int) -> str | None:
-    """Cover on disk for the VK post; videos stay Telegram-only for now."""
+    """Cover on disk for the VK post; videos stay Telegram-only for now.
+
+    A real photograph of the subject beats a Pillow text-plate: the owner
+    rejected the wall reading as "news as text on a photo". The primary row is
+    the rendered cover, but S6 stores a source's lead photo separately as an
+    `article_image` (`is_primary=False`), so that row is preferred here when it
+    exists and survives on disk. Only when there is no photograph does the
+    template cover stand in — a caption plate is better than a bare wall post.
+    """
     from tgfarm.db.models import Media as MediaRow
 
     with session_scope() as session:
+        photo = session.execute(
+            select(MediaRow)
+            .where(
+                MediaRow.post_id == post_id,
+                MediaRow.kind == "article_image",
+            )
+            .order_by(MediaRow.id)
+        ).scalars().first()
+        if photo and photo.path and Path(photo.path).exists():
+            return photo.path
         row = session.execute(
             select(MediaRow)
             .where(MediaRow.post_id == post_id, MediaRow.is_primary.is_(True))
