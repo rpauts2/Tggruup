@@ -366,6 +366,30 @@ sources:
     min_interval_s: 3600
     params: {owner: langchain-ai, repo: langchain, what: releases}
 
+  # Trending is the "what did people discover this week" signal: the tool and
+  # library discoveries that read as a top list (Upscayl, APKStart), not a wire.
+  - <<: *defaults
+    id: github_trending_all
+    name: "GitHub: trending (все языки)"
+    kind: github_trending
+    url: ""
+    lang: en
+    niches: [tech, software]
+    weight: 0.66
+    min_interval_s: 7200
+    params: {since: weekly, max_items: 25}
+
+  - <<: *defaults
+    id: github_trending_python
+    name: "GitHub: trending Python"
+    kind: github_trending
+    url: ""
+    lang: en
+    niches: [tech, software]
+    weight: 0.58
+    min_interval_s: 7200
+    params: {since: weekly, language: python, max_items: 15}
+
   # ============================================================== YOUTUBE
   # Feeds carry a title and a description only — the pipeline treats them as
   # headlines, not articles.

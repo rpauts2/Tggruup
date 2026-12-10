@@ -25,6 +25,7 @@ from tgfarm.s1_sources.base import (
 )
 from tgfarm.s1_sources.extra_sources import (
     GitHubCollector,
+    GitHubTrendingCollector,
     HackerNewsCollector,
     RedditCollector,
     WebSearchCollector,
@@ -221,6 +222,7 @@ FETCHERS: dict[str, Collector] = {
     "hackernews": HackerNewsCollector(),
     "youtube": YouTubeCollector(),
     "github": GitHubCollector(),
+    "github_trending": GitHubTrendingCollector(),
     "websearch": WebSearchCollector(),
     "telegram": TelegramCollector(),
 }

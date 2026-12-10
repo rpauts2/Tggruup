@@ -194,6 +194,97 @@ class GitHubCollector:
         return items
 
 
+TRENDING_KINDS = {"daily", "weekly", "monthly"}
+
+
+class GitHubTrendingCollector:
+    """github.com/trending — the day/week's most-starred repositories.
+
+    Releases of one repo (`GitHubCollector`) answer "this project changed". This
+    answers the question the owner actually asked for: "what did people discover
+    this week" — the Upscayl, APKStart, tool-roundup material that reads as a
+    top list rather than a news wire. GitHub has no trending feed, so this scrapes
+    the HTML list: one `article.Box-row` per repository.
+
+    `params`:
+      since   — daily | weekly | monthly (default weekly)
+      language — optional path segment, e.g. `python`, to scope the list
+      max_items — cap (default 25)
+
+    The `external_id` is the repository URL, so a repo that trends two weeks in a
+    row is one cluster, not a reprint: the dedup stage collapses it by identity.
+    """
+
+    kind = "github_trending"
+
+    def render_url(self, spec: SourceSpec) -> str:
+        params = spec.params or {}
+        since = str(params.get("since", "weekly"))
+        if since not in TRENDING_KINDS:
+            since = "weekly"
+        base = "https://github.com/trending"
+        language = params.get("language")
+        if language:
+            base = f"{base}/{urllib.parse.quote(str(language))}"
+        return f"{base}?since={since}"
+
+    async def fetch(self, spec: SourceSpec, client: httpx.AsyncClient) -> list[RawItem]:
+        from bs4 import BeautifulSoup
+
+        params = spec.params or {}
+        max_items = int(params.get("max_items", 25) or 25)
+        await RATE.http.take()
+        resp = await client.get(self.render_url(spec))
+        if resp.status_code != 200:
+            raise RuntimeError(f"github trending {resp.status_code}")
+        soup = BeautifulSoup(resp.text, "lxml")
+
+        items: list[RawItem] = []
+        for art in soup.select("article.Box-row")[:max_items]:
+            link = art.select_one("h2 a")
+            if link is None or not link.get("href"):
+                continue
+            # The anchor text is "owner / repo" with stray whitespace; collapse
+            # it to the canonical slug so the headline reads as one name.
+            repo = " ".join(link.get_text().split()).replace(" / ", "/")
+            url = f"https://github.com{link['href'].split('?')[0]}"
+            desc_el = art.select_one("p")
+            description = desc_el.get_text(strip=True) if desc_el else ""
+            language_el = art.select_one("[itemprop='programmingLanguage']")
+            language = language_el.get_text(strip=True) if language_el else ""
+            # The star count lives in the anchor that links to /stargazers; the
+            # fork count is the sibling that links to /forks. Matching the href
+            # is stable across GitHub's icon-markup changes (a class on the
+            # nested <svg> is not).
+            stars_el = art.select_one("a[href$='/stargazers']")
+            stars = stars_el.get_text(strip=True) if stars_el else ""
+            bits = [
+                b
+                for b in (
+                    description,
+                    f"Язык: {language}" if language else "",
+                    f"звёзд: {stars}" if stars else "",
+                )
+                if b
+            ]
+            body = "\n\n".join(bits) or repo
+            title = f"{repo}" if len(repo) >= 8 else f"{repo}: {description[:60]}"
+            items.append(
+                RawItem(
+                    source_id=spec.id,
+                    external_id=external_id_for(url, None),
+                    url=url,
+                    title=title[:400],
+                    text=body[:6000],
+                    lang=spec.lang or "en",
+                    published_at=datetime.now(UTC),
+                    niche_hint=list(spec.niches),
+                    source_weight=spec.weight,
+                )
+            )
+        return items
+
+
 class WebSearchCollector:
     """Tavily / Serper as a source: one news query per niche.
 
@@ -292,6 +383,7 @@ def _parse_iso(value: str | None) -> datetime | None:
 
 __all__ = [
     "GitHubCollector",
+    "GitHubTrendingCollector",
     "HackerNewsCollector",
     "RedditCollector",
     "WebSearchCollector",
