@@ -32,8 +32,18 @@ log = get_logger(__name__)
 
 EDITOR_ENTRY = "https://dzen.ru/profile/editor/create"
 PUBLISHER_ID_RE = re.compile(r"/profile/editor/id/([0-9a-f]+)/")
-PUBLICATION_ID_RE = re.compile(r"dzen\.ru/(?:a|b)/([A-Za-z0-9_-]+)")
-MEDIA_ID_RE = re.compile(r"/media/[^/]+/([A-Za-z0-9_-]+)")
+#: The same spellings the publisher accepts (`tgfarm/dzen_web.py:PUBLICATION_REF`,
+#: `MEDIA_REF`), kept as a separate copy on purpose: this module must not import
+#: the publisher's browser stack. The optional host is what lets a
+#: `/publisher/<id>/a/<article>` link and a root-relative `/a/<article>` name the
+#: same article — the publisher learned that on the live database (`5718327`)
+#: while this extractor kept the absolute-only grammar and silently dropped those
+#: rows. Unlike the publisher, this side keeps no minimum id length: Studio rows
+#: in the existing fixtures carry short ids, so the floor here would drop real
+#: rows rather than reject an editor path (`tests/test_twin_modules_no_drift.py`
+#: pins the host/path agreement, not the length).
+PUBLICATION_ID_RE = re.compile(r"(?:https?://dzen\.ru)?/(?:a|b)/([A-Za-z0-9_-]+)")
+MEDIA_ID_RE = re.compile(r"(?:https?://dzen\.ru)?/media/[^/]+/([A-Za-z0-9_-]+)")
 SUBSCRIBERS_RE = re.compile(r"(\d[\d\s\u00a0\u202f]*)\s+подписчик", re.I)
 STATE_FILE = "dzen_stats_state.json"
 
