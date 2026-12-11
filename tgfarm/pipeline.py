@@ -865,6 +865,19 @@ def collect_alerts(now: datetime | None = None) -> list[dict]:
             .order_by(PipelineRun.id.desc())
             .limit(1)
         ).scalar_one_or_none()
+        # When the scheduler last wrote a `cycle` row, and how many channels
+        # asked for work at all. Both are the inputs to "the farm is silent":
+        # a dead scheduler writes no rows, and a base with every channel
+        # disabled is idle by configuration, not broken.
+        last_cycle_at = session.execute(
+            select(PipelineRun.created_at)
+            .where(PipelineRun.stage == "cycle")
+            .order_by(PipelineRun.id.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+        enabled_channels = session.execute(
+            select(func.count()).select_from(Channel).where(Channel.enabled.is_(True))
+        ).scalar_one()
         last_alert_delivery = session.execute(
             select(PipelineRun.status, PipelineRun.error)
             .where(PipelineRun.stage == "alert_delivery")
@@ -1567,6 +1580,22 @@ def _pending_cluster_ids(limit: int) -> list[str]:
         return ids
 
 
+def _route_skip_notes(cluster_ids: list[str]) -> list[str]:
+    """Why the router dropped destinations for this cycle's clusters.
+
+    Read from the router's own registry — the decision was made once, during
+    `plan_cluster`, and re-planning here would both cost a second routing pass
+    and report a decision the cycle never made. A cluster the router never saw
+    (because S3 skipped it before `_remember_skips`) simply contributes nothing.
+    """
+    from tgfarm.s3_router import route_skips
+
+    notes: list[str] = []
+    for cluster_id in cluster_ids:
+        notes.extend(skip.note() for skip in route_skips(cluster_id))
+    return notes
+
+
 def _passed_post_ids(limit: int = 1000) -> list[str]:
     with session_scope() as session:
         rows = session.execute(
@@ -1609,6 +1638,7 @@ async def run_cycle(
 
     # ------------------------------------------------------------ S4 generate
     cluster_ids = await to_thread(_pending_cluster_ids, max_clusters)
+    generated: dict = {}
     if cluster_ids:
         async def _generate() -> dict:
             created: list[str] = []
@@ -1616,7 +1646,28 @@ async def run_cycle(
                 created.extend(await s4_generation.run(cluster_id))
             return {"clusters": len(cluster_ids), "drafts": len(created)}
 
-        await _stage(result, "s4_generate", _generate)
+        generated = await _stage(result, "s4_generate", _generate) or {}
+
+    # ---------------------------------------------------------------- S3 route
+    # S3 has no job of its own — routing happens inside `s4_generation.run` — so
+    # the journal used to carry no line for it and the matrix could only INFER
+    # that routing happened. The two numbers routing produces are already in
+    # hand here (clusters handed to S4, drafts they returned) and the skipped
+    # destinations are already recorded by the router; this row just publishes
+    # them so A3 prints an attributable S3 line instead of a guess.
+    async def _route_row() -> dict:
+        return {}
+
+    await _stage(
+        result,
+        "s3_route",
+        _route_row,
+        meta={
+            "clusters_routed": len(cluster_ids),
+            "drafts_generated": int(generated.get("drafts", 0) or 0),
+            "skipped": _route_skip_notes(cluster_ids),
+        },
+    )
 
     # ------------------------------------------------------------ S5 quality
     async def _quality() -> dict:

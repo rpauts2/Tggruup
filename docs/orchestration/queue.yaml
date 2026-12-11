@@ -2565,3 +2565,51 @@ tasks:
     completed_at: null
     evidence: []
     next_action: 'BLOCKED на P41-B: сначала «после» обогащения, затем тот же замер по P42-A в том же цикле.'
+
+  - id: P43-A
+    title: Give S3 routing its own journal row instead of inferring it from S4
+    description: >
+      READINESS_MATRIX называл S3 единственным этапом с INFERRED live-состоянием:
+      собственной строки в журнале у него не было, и «маршрутизация произошла»
+      выводили из `s4_generate` ок. Два числа у цикла уже под рукой —
+      `cluster_ids`, переданные в S4, и число вернувшихся черновиков — а
+      отброшенные назначения уже записаны реестром роутера. Задача — опубликовать
+      их строкой `s3_route`, не гоняя маршрутизацию второй раз.
+    priority: medium
+    category: observability
+    status: INTEGRATED
+    owner_role: Backend Engineer
+    owner_agent: coordinator
+    base_sha: 2a3129d5f0a3eafcd05aba1a3394d41e58b23568
+    worktree: .
+    branch: main
+    allowed_paths:
+    - tgfarm/pipeline.py
+    - tools/autonomy_chain_report.py
+    - tests/test_s3_route_journal.py
+    depends_on: []
+    blocked_by: []
+    p_refs: []
+    acceptance: >
+      Цикл пишет строку стадии `s3_route` с `clusters_routed`, `drafts_generated`
+      и `skipped`; причина отказа берётся из реестра роутера, а не из второго
+      прохода; нулевой цикл отличается от неизмеренного; отчёт цепочки знает
+      это имя.
+    test_commands:
+    - python -m pytest -q tests/test_s3_route_journal.py
+    - python -m pytest -q tests/test_w19a_chain_report.py tests/test_pipeline.py
+    review_status: SELF_CHECKED_BY_COORDINATOR
+    integration_status: INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    tool_calls_used: null
+    started_at: '2026-12-11T02:15:00+00:00'
+    updated_at: '2026-12-11T02:55:00+00:00'
+    completed_at: '2026-12-11T02:55:00+00:00'
+    evidence:
+    - 'RED→GREEN: tests/test_s3_route_journal.py — 3 падали (`''s3_route''` отсутствовал в журнале), зелёные после правки.'
+    - 'TEST_VERIFIED: 154 passed, 4 xfailed на tests/test_pipeline.py + test_w25a_queue.py + test_autonomy_chain_offline.py; полный набор 4 424 passed, 33 skipped, 4 xfailed, exit 0 (354.61s).'
+    - 'SEAM: `grep -rn s3_route tgfarm/` даёт определение в pipeline.py:1650 и запись в tools/autonomy_chain_report.py:43 — имя читается отчётом цепочки, не только пишется.'
+    - 'UNKNOWN: живой строки `s3_route` ещё нет — последний цикл 2026-11-22, правка после него. До живого прогона ячейка S3 остаётся CODE_VERIFIED, не OBSERVED.'
+    next_action: Closed. Наблюдение на живой базе — в P42-B (тот же цикл снимет все три).
+

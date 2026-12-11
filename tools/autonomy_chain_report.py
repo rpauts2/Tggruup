@@ -40,6 +40,7 @@ DEFAULT_DB = REPO_ROOT / "tgfarm.db"
 CHAIN_STAGES: list[tuple[str, str]] = [
     ("s1_collect", "source items collected (unreachable offline; see below)"),
     ("s2_trends", "candidate cluster exists and is ranked (heat)"),
+    ("s3_route", "clusters routed to destinations, with the ones dropped and why"),
     ("s4_generate", "draft with provenance (sources cite seeded urls)"),
     ("s5_quality", "gate verdict with reason (gated/rejected)"),
     ("s6_visual", "media recorded for passed drafts"),
