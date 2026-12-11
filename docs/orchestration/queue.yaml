@@ -2613,3 +2613,54 @@ tasks:
     - 'UNKNOWN: живой строки `s3_route` ещё нет — последний цикл 2026-11-22, правка после него. До живого прогона ячейка S3 остаётся CODE_VERIFIED, не OBSERVED.'
     next_action: Closed. Наблюдение на живой базе — в P42-B (тот же цикл снимет все три).
 
+  - id: P43-B
+    title: Watch the farm's own stall — no publication for N days is an outage
+    description: >
+      Живая ферма опубликовала последний пост 2026-11-17 01:47, последний цикл
+      записан 2026-11-22 07:44 — 19 дней тишины при 766 опубликованных постах и
+      диске C:, заполненном на 99% (4.4 ГБ свободно из 238). Watchdog не поднял
+      ничего: его алерты смотрят на стадии, а не на отсутствие результата.
+      Задача — alert вида `farm_stalled`, когда при mode=live и включённых
+      каналах за окно не появилось ни одной публикации и ни одной новой строки
+      `cycle`. Перезапуск процесса — решение владельца (AGENTS.md §1).
+    priority: high
+    category: observability
+    status: INTEGRATED
+    owner_role: Backend Engineer
+    owner_agent: coordinator
+    base_sha: 397c1b0a133ea752c2b503367210a6fadc1c5a3e
+    worktree: .
+    branch: main
+    allowed_paths:
+    - tgfarm/pipeline.py
+    - tgfarm/core/settings.py
+    - tests/test_farm_stall_alert.py
+    - tests/conftest.py
+    - .env.example
+    depends_on: []
+    blocked_by: []
+    p_refs: []
+    acceptance: >
+      При mode=live, включённых каналах и отсутствии и публикаций, и новых
+      строк `cycle` за окно поднимается один алерт с числом дней тишины и
+      последним известным временем; в dry/off и при пустой базе алерта нет;
+      окно настраивается.
+    test_commands:
+    - python -m pytest -q tests/test_farm_stall_alert.py
+    - python -m pytest -q tests/test_smart_farm.py tests/test_pipeline.py
+    review_status: SELF_CHECKED_BY_COORDINATOR
+    integration_status: INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    tool_calls_used: null
+    started_at: '2026-12-11T03:00:00+00:00'
+    updated_at: '2026-12-11T03:35:00+00:00'
+    completed_at: '2026-12-11T03:35:00+00:00'
+    evidence:
+    - 'OBSERVED (read-only): newest published_at 2026-11-17 01:47:28, newest cycle 2026-11-22 07:44:30, newest post row 2026-11-17 07:38; с 2026-11-17 ни одной публикации; свободно 4.4 ГБ на C: (99% занято).'
+    - 'RED→GREEN: tests/test_farm_stall_alert.py — 7 предикатных тестов падали на отсутствии `_farm_stall_alert`; 5 тестов шва падали на `assert []` и на `''farm_stalled'' in [backup_missing, disk_space_check_failed]`. После шва: 13 passed.'
+    - 'SEAM: `grep -rn _farm_stall_alert tgfarm/ tools/` → определение (pipeline.py:347), новый ключ окна (pipeline.py:46), вызов в collect_alerts (pipeline.py:989). Алерт достижим из watchdog и /api/status, а не только из теста.'
+    - 'ПОЧЕМУ ПРЕЖНИЙ АЛЕРТ МОЛЧАЛ: `_publication_liveness_alert` начинается с `if queued_count <= 0: return None`, а queued_count — только due `scheduled` (3 строки); 638 gated не считаются, отсутствие строк `cycle` не читается никем.'
+    - 'TEST_VERIFIED: 160 passed на 9 соседних файлах алертов/пайплайна; конфигурируемое окно покрыто тестом (ALERT_FARM_STALL_HOURS=960 → 19 дней тишины внутри окна, алерта нет).'
+    - 'UNKNOWN: живой базы с этим алертом нет — она не перезапускалась (AGENTS.md §1); OBSERVED появится только после пуска владельцем.'
+    next_action: 'Closed по коду. Наблюдение в живом процессе — за владельцем (перезапуск serve/desktop).'

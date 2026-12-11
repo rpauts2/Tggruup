@@ -28,16 +28,22 @@ from sqlalchemy import and_, func, or_, select
 from tgfarm import plan_execution, s4_generation
 from tgfarm.config import get_config
 from tgfarm.core.logging import get_logger
-from tgfarm.core.run import StageTimer, counters_state, to_thread
+from tgfarm.core.run import StageTimer, counters_state, ensure_utc, to_thread
 from tgfarm.core.security import redact_sensitive_text
 from tgfarm.core.settings import get_settings
-from tgfarm.db.models import Cluster, CrosspostLog, PipelineRun, Post, RawItem, Source
+from tgfarm.db.models import Channel, Cluster, CrosspostLog, PipelineRun, Post, RawItem, Source
 from tgfarm.db.session import session_scope
 from tgfarm.llm.client import stage_scope
 
 log = get_logger(__name__)
 
 MAX_CLUSTERS_PER_CYCLE = 1000
+
+#: How long a live farm may be silent before `farm_stalled` speaks. Three days,
+#: not the `alert_no_publish_hours` window: that one is tuned for "a post was
+#: due and did not go out" and would fire every weekend. This alert is about the
+#: scheduler not existing any more, and the live base sat at 19 days.
+FARM_STALL_WINDOW_HOURS = 72
 
 _cycle_started_at: datetime | None = None
 _cycle_finished_at: datetime | None = None
@@ -334,6 +340,62 @@ def _offline_drafting_alert(
             "Ферма пишет, но собственные гейты это отвергают. Проверь LLM-провайдера "
             "(ключ, квоту, LLM_PROVIDERS) — публикации возобновятся только после того, "
             "как отвечать начнёт модель, а не шаблон."
+        ),
+    }
+
+
+def _farm_stall_alert(
+    *,
+    mode: str,
+    enabled_channels: int,
+    last_published_at: datetime | None,
+    last_cycle_at: datetime | None,
+    now: datetime,
+    window_hours: int = 72,
+) -> dict | None:
+    """Say so when the farm has stopped producing anything at all.
+
+    Every other alert here watches a stage: one that threw, timed out, or drafted
+    offline. A farm whose scheduler stopped writing `cycle` rows produces no
+    failing stage, so the live base went 19 days without a publication (last
+    2026-11-17 01:47) with nothing raised. Both conditions must hold — no new
+    cycle *and* no publication — because a farm that is cycling but cannot
+    publish is a different fault with a different fix.
+    """
+    if mode != "live" or int(enabled_channels) <= 0:
+        return None
+    if last_cycle_at is None and last_published_at is None:
+        # A fresh install has nothing to have stopped.
+        return None
+    cutoff = now - timedelta(hours=max(1, int(window_hours)))
+    last_cycle = ensure_utc(last_cycle_at)
+    last_publish = ensure_utc(last_published_at)
+    if last_cycle is not None and last_cycle >= cutoff:
+        return None
+    if last_publish is not None and last_publish >= cutoff:
+        return None
+    quiet_from = max(
+        [value for value in (last_cycle, last_publish) if value is not None]
+    )
+    days = max(1, int((now - quiet_from).total_seconds() // 86400))
+    published = (
+        f"последняя публикация {last_publish:%Y-%m-%d %H:%M} UTC"
+        if last_publish is not None
+        else "публикаций не было"
+    )
+    cycle = (
+        f"последний цикл {last_cycle:%Y-%m-%d %H:%M} UTC"
+        if last_cycle is not None
+        else "циклов не было"
+    )
+    return {
+        "level": "error",
+        "code": "farm_stalled",
+        "message": (
+            f"Ферма молчит {days} дн. больше окна в {int(window_hours)} ч: {published}, "
+            f"{cycle}. Ни одна стадия не падает — планировщик ничего не запускает. "
+            "Проверь процесс serve/desktop и свободное место на диске; перезапуск — "
+            "решение владельца."
         ),
     }
 
@@ -919,6 +981,21 @@ def collect_alerts(now: datetime | None = None) -> list[dict]:
         )
         if liveness:
             alerts.append(liveness)
+    # `no_publications` above only speaks while posts are queued: it reads the
+    # oldest waiting post, so a base whose 638 gated posts never become due, or
+    # whose scheduler stopped writing `cycle` rows entirely, stays silent. The
+    # live farm went 19 days that way (last publication 2026-11-17, last cycle
+    # 2026-11-22) and nothing fired. This checks the absence of output directly.
+    stalled = _farm_stall_alert(
+        mode=str(getattr(settings, "mode", "dry")),
+        enabled_channels=int(enabled_channels or 0),
+        last_published_at=last_published,
+        last_cycle_at=last_cycle_at,
+        now=current,
+        window_hours=int(getattr(settings, "alert_farm_stall_hours", FARM_STALL_WINDOW_HOURS)),
+    )
+    if stalled:
+        alerts.append(stalled)
     alerts.extend(_queue_backlog_alerts(
         int(scheduled or 0),
         int(gated or 0),

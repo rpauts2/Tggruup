@@ -580,6 +580,12 @@ class Settings(BaseSettings):
     source_enrich_max_requests: int = Field(default=40, alias="SOURCE_ENRICH_MAX_REQUESTS")
     # Operational alerts: the farm must say out loud when it stops shipping.
     alert_no_publish_hours: int = Field(default=3, alias="ALERT_NO_PUBLISH_HOURS")
+    #: How long a live farm may go without *any* new cycle row or publication
+    #: before `farm_stalled` speaks. Deliberately its own window, not
+    #: `ALERT_NO_PUBLISH_HOURS`: 3 hours answers "a due post did not go out",
+    #: where a weekend would trip it, while this one answers "the scheduler
+    #: stopped existing" — the live base sat that way for 19 days.
+    alert_farm_stall_hours: int = Field(default=72, alias="ALERT_FARM_STALL_HOURS")
     # Warn when scheduled publication or editorial review queues grow beyond these limits.
     # Interval mode schedules posts far ahead by design, so the scheduled queue is
     # naturally larger than the old 100-post world; tune to taste.
