@@ -1341,6 +1341,10 @@ def _matching_language(items: list, language: str) -> list:
     ]
 
 
+#: The separator `DraftPost.editorial_len` inserts between hook and body.
+_HOOK_BODY_SEPARATOR = 1
+
+
 def _split_sentences(text: str) -> list[str]:
     cleaned = strip_html(text or "").strip()
     if not cleaned:
@@ -1455,7 +1459,11 @@ def compose_offline_post(
     # online budget. Measuring against the full persona floor here would refuse
     # drafts the gate would happily accept, and short-circuiting the demo path.
     floor = min(floor, 300 if persona.get("platform") == "dzen" else 200)
-    budget = max(80, total_budget - len(hook) - cta_cost)
+    # `DraftPost.editorial_len` — what `gate_length` compares against `max_chars` —
+    # joins hook and body with a space. The budget must pay for that separator, or
+    # a body filled exactly to budget lands one character past the ceiling and the
+    # gate rejects a draft the composer had just declared publishable.
+    budget = max(80, total_budget - len(hook) - cta_cost - _HOOK_BODY_SEPARATOR)
     min_budget = max(0, floor - len(hook))
 
     body_parts: list[str] = []
@@ -1470,10 +1478,6 @@ def compose_offline_post(
         if used >= max(min_budget, budget * 0.85):
             break
 
-    if not body_parts:
-        body_parts = [hook_title]
-    body = "\n\n".join(body_parts)
-
     # Padding is not an option. The old Dzen path appended a fixed
     # "Подробности и первоисточники — в ссылках ниже." line to reach the floor;
     # that is invented text on a page whose every sentence is judged against
@@ -1481,7 +1485,15 @@ def compose_offline_post(
     # fill the floor is reported as empty so the caller skips it instead of
     # producing a post the length gate will reject (20,197 of the live farm's
     # 25,481 rejections were exactly this).
-    if len(" ".join([hook, body])) < floor:
+    #
+    # The same rule covers a cluster with no usable sentence at all. The old
+    # fallback wrote `hook_title` into the body, so the post restated its own
+    # headline and `gate_copyright` rejected it at 100% reproduction / 0% new
+    # vocabulary: 778 of the 1,764 copyright rejects among the 4,347 VK drafts
+    # in the live replay were this exact shape. A headline is not a body.
+    body = "\n\n".join(body_parts)
+
+    if len(" ".join([hook, body])) < floor or not body:
         return {
             "hook": "",
             "body": "",

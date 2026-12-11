@@ -2231,7 +2231,8 @@ tasks:
     - 'TEST_VERIFIED: tests/test_offline_drafting_alert.py — 8 passed (алерт `llm_offline_drafting` только при mode=live + LLM включён + >=10 черновиков + >=80% офлайна).'
     - 'GIT_VERIFIED: df1cc28 на github/main. Удалена придуманная строка «Подробности и первоисточники — в ссылках ниже», которая добивала текст до пола.'
     - 'OBSERVED (не сделано в этой задаче): порог `plans_after_llm_gate` по каналам не обобщён — офлайн-цикл всё ещё создаёт пост и получает отказ гейта вместо отказа на входе.'
-    next_action: Closed. Остаток вынесен в P40-A.
+    - 'OBSERVED (2026-12-11, реплей над живыми кластерами): пол и отказ работают, но остались две дыры — заголовок записывался в тело (778 copyright-отказов) и тело могло выйти на символ за потолком (10 случаев). Закрыты в P42-A.'
+    next_action: Closed. Остаток вынесен в P40-A; две дыры композера закрыты в P42-A.
 
   - id: P39-D
     title: Extract article text with trafilatura in S1 (fallback to strip_html)
@@ -2469,3 +2470,98 @@ tasks:
     completed_at: null
     evidence: []
     next_action: 'BLOCKED на P41-A: нужен живой цикл S1 (mode=live у владельца), затем тот же read-only замер.'
+
+  - id: P42-A
+    title: Stop the offline composer from writing the headline into the body
+    description: >
+      Read-only replay of `compose_offline_post` over the 13 106 newest live
+      clusters: of 4 347 VK drafts that clear the length floor, 1 764 (40.6%)
+      are rejected by `gate_copyright`, and 778 of them are one defect. When no
+      sentence in the cluster survives `_distinct_sentences`, `body_parts` stayed
+      empty and the fallback wrote `hook_title` into the body; hook and body then
+      differ by one full stop, so the gate sees 100% of the headline reproduced
+      with 0% new vocabulary. A second defect: the body budget did not pay for
+      the space `DraftPost.editorial_len` puts between hook and body, so a body
+      filled exactly to budget produced 901 characters against `max 900`
+      (10 live cases). Both are the composer producing a draft the gate can see
+      coming. The refusal message also named only "no ru source", so a Russian
+      cluster refused for a missing body read as a language misconfiguration.
+    priority: high
+    category: product
+    status: INTEGRATED
+    owner_role: Quality-Gate Engineer
+    owner_agent: coordinator
+    base_sha: 2a5c2a657dd81ea1c8b82832fd4802373baf257f
+    worktree: .
+    branch: main
+    allowed_paths:
+    - tgfarm/llm/client.py
+    - tgfarm/s4_generation/__init__.py
+    - tests/test_p39c_offline_composer_no_headline_body.py
+    - tests/test_p39c_offline_composer_ceiling.py
+    - tests/test_p39c_offline_refusal_reason.py
+    depends_on:
+    - P39-C
+    blocked_by: []
+    p_refs: []
+    acceptance: >
+      Кластер, у которого есть только заголовок, даёт пустой черновик, а не
+      пост, повторяющий свой хук; чей-либо черновик композера не превышает
+      `max_chars`, который читает `gate_length`; отказ офлайн-композера
+      называет настоящую причину. Поведение онлайн-пути не меняется.
+    test_commands:
+    - python -m pytest -q tests/test_p39c_offline_composer_no_headline_body.py tests/test_p39c_offline_composer_ceiling.py tests/test_p39c_offline_refusal_reason.py
+    review_status: SELF_CHECKED_BY_COORDINATOR
+    integration_status: INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    tool_calls_used: null
+    started_at: '2026-12-11T01:10:00+00:00'
+    updated_at: '2026-12-11T02:05:00+00:00'
+    completed_at: '2026-12-11T02:05:00+00:00'
+    evidence:
+    - 'RED→GREEN: tests/test_p39c_offline_composer_no_headline_body.py — 2 из 3 падали на старом коде (`body` = заголовок), зелёные после правки.'
+    - 'RED→GREEN: tests/test_p39c_offline_composer_ceiling.py — падали с `901 <= 900` и `341 <= 340`, зелёные после учёта разделителя.'
+    - 'RED→GREEN: tests/test_p39c_offline_refusal_reason.py — старый текст «offline composer has no ru source» падает на русском кластере без тела, новый проходит.'
+    - 'TEST_VERIFIED: 11 passed по четырём композерным файлам; 91 passed по всем 14 связанным файлам; полный набор 4 419 passed, 33 skipped, 4 xfailed, exit 0 (357.16s).'
+    - 'OBSERVED (read-only replay, 13 106 live clusters, personas zen_misc_ru и vk_misc_ru): VK — 4 347 черновиков → 2 506 (было 4 347 при 1 764 copyright-отказах), из них 2 462 проходят гейт (было 2 573), 44 copyright-отказа (было 1 764), 0 length-отказов; максимальная длина 900 = потолок. Dzen не изменился: 1 917 черновиков, 1 915 проходят, 2 copyright-отказа.'
+    - 'UNKNOWN: на живых данных «после» не снято — последний живой цикл 2026-11-22 07:44, правка в него не входила. Числа выше — реплей офлайн-функции над живыми кластерами, не прогон фермы.'
+    next_action: Closed. Прогон на живой ферме — в P41-B вместе с обогащением тела статьи.
+
+  - id: P42-B
+    title: Turn the P41-A/P42-A change into a measured live before/after
+    description: >
+      Два изменения ждут живой фермы и ни одно не проверено ею: P41-A кладёт
+      тело статьи в raw_items, P42-A перестаёт писать заголовок в тело и
+      соблюдает потолок. Нужен один живой цикл (mode=live запускает владелец),
+      после которого те же read-only замеры дают таблицу до/после.
+    priority: high
+    category: observability
+    status: BLOCKED
+    owner_role: Analyst
+    owner_agent: null
+    base_sha: 2a5c2a657dd81ea1c8b82832fd4802373baf257f
+    worktree: .
+    branch: main
+    allowed_paths:
+    - tools/measure_source_text.py
+    depends_on: []
+    blocked_by:
+    - P41-B
+    p_refs: []
+    acceptance: >
+      Таблица до/после из тех же read-only замеров: thin/usable, медиана длины
+      текста, length-отказы, copyright-отказы, доля перепечаток, прошедших
+      копирайт-гейт. Живой цикл запускает владелец; агент только читает.
+    test_commands:
+    - python tools/measure_source_text.py --json
+    review_status: NOT_APPLICABLE
+    integration_status: NOT_STARTED
+    retry_count: 0
+    attempt_limit: 2
+    tool_calls_used: null
+    started_at: null
+    updated_at: '2026-12-11T02:05:00+00:00'
+    completed_at: null
+    evidence: []
+    next_action: 'BLOCKED на P41-B: сначала «после» обогащения, затем тот же замер по P42-A в том же цикле.'

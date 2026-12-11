@@ -504,8 +504,13 @@ async def generate(
         payload, response = offline, LLMResponse("", OFFLINE_PROVIDER, OFFLINE_MODEL, 0)
 
     if response.provider == OFFLINE_PROVIDER and not payload.get("hook"):
+        # The composer refuses for two honest reasons — no source in the
+        # channel's language, or no usable body beyond the headline — and the
+        # old message named only the first, so a cluster that was refused for
+        # the second read in the journal as if its language were wrong.
         raise ProviderUnavailable(
-            f"offline composer has no {persona.language} source for "
+            f"offline composer produced no {persona.language} draft "
+            f"(no in-language source, headline only, or below the floor) for "
             f"{plan.cluster_public_id}"
         )
     draft = normalise(payload, persona, plan.angle, items)
