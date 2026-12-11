@@ -308,7 +308,13 @@ def render_for_post(draft: DraftPost, persona: Persona) -> MediaAsset:
     return render(spec_for_post(draft, persona), persona)
 
 
-def persist_media(post_public_id: str, asset: MediaAsset, is_primary: bool = True) -> None:
+def persist_media(post_public_id: str, asset: MediaAsset, is_primary: bool = True) -> bool:
+    """Write `asset` as media of `post_public_id`. Returns whether a row was saved.
+
+    The caller cannot otherwise tell "saved" from "the post row is gone": the
+    early return for a missing post used to be indistinguishable from success, so
+    S6 reported a cover as rendered (see `run`) that was never persisted.
+    """
     from sqlalchemy import select
 
     from tgfarm.db.models import Media as MediaRow
@@ -316,13 +322,13 @@ def persist_media(post_public_id: str, asset: MediaAsset, is_primary: bool = Tru
     from tgfarm.db.session import session_scope
 
     if asset.path is None:
-        return
+        return False
     with session_scope() as session:
         post = session.execute(
             select(PostRow).where(PostRow.public_id == post_public_id)
         ).scalar_one_or_none()
         if post is None:
-            return
+            return False
 
         # Re-rendering must repair the existing row, not append a second one:
         # `_post_view` reads the first primary row and a stale one pointing at a
@@ -335,7 +341,7 @@ def persist_media(post_public_id: str, asset: MediaAsset, is_primary: bool = Tru
                 row.is_primary = is_primary
                 row.sha = asset.sha
                 row.kind = asset.kind
-                return
+                return True
 
         reusable = next((r for r in siblings if not Path(r.path).exists()), None)
         if reusable is not None:
@@ -346,7 +352,7 @@ def persist_media(post_public_id: str, asset: MediaAsset, is_primary: bool = Tru
             reusable.sha = asset.sha
             reusable.caption = asset.caption
             reusable.is_primary = is_primary
-            return
+            return True
 
         session.add(
             MediaRow(
@@ -360,6 +366,7 @@ def persist_media(post_public_id: str, asset: MediaAsset, is_primary: bool = Tru
                 is_primary=is_primary,
             )
         )
+        return True
 
 
 def prune_orphan_media() -> int:
@@ -414,8 +421,7 @@ def repair(post_public_ids: list[str] | None = None) -> dict:
         if persona is None:
             continue
         asset = render_for_post(draft, persona)
-        if asset.path:
-            persist_media(public_id, asset)
+        if asset.path and persist_media(public_id, asset):
             fixed += 1
 
     return {
@@ -532,8 +538,8 @@ async def run(post_public_ids: list[str]) -> dict[str, int]:
             asset = await to_thread(render_for_post, draft, persona)
 
         if asset.path:
-            await to_thread(persist_media, public_id, asset)
-            rendered += 1
+            if await to_thread(persist_media, public_id, asset):
+                rendered += 1
 
     from tgfarm.s6_visual.article_images import attach_inline_images
 
