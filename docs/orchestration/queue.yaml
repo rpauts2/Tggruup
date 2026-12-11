@@ -2664,3 +2664,108 @@ tasks:
     - 'TEST_VERIFIED: 160 passed на 9 соседних файлах алертов/пайплайна; конфигурируемое окно покрыто тестом (ALERT_FARM_STALL_HOURS=960 → 19 дней тишины внутри окна, алерта нет).'
     - 'UNKNOWN: живой базы с этим алертом нет — она не перезапускалась (AGENTS.md §1); OBSERVED появится только после пуска владельцем.'
     next_action: 'Closed по коду. Наблюдение в живом процессе — за владельцем (перезапуск serve/desktop).'
+
+  - id: P44-A
+    title: Keep the collector's own diagnosis in its journal row, not only its counters
+    description: >
+      `s8_analytics.run()` уже отвечает, почему каждая площадка собрала ноль —
+      `dzen_status`/`dzen_reason`, `vk_status`/`vk_reason` — именно чтобы «saved: 0»
+      отличалось от «площадке нечего измерять». Но `_stage` писал в журнал только
+      счётчики плюс `meta` вызывающего, а цикл не передавал ничего: живая строка
+      `s8_analytics` выглядит как `{"counters": "partial", "unmeasured":
+      ["items_in"]}`. Замер 2026-12-11: `post_stats` покрывает 16 из 766
+      опубликованных постов (2.1%), все 17 дзеновских строк с views=0, и матрица
+      могла сказать только «голодно» — журнал, где должен был лежать ответ, пуст.
+      Задача — довести ответ этапа до его собственной строки журнала, в цикле и в
+      тике `_metrics_learning_tick`, через явный, названный по ключам помощник.
+    priority: high
+    category: observability
+    status: INTEGRATED
+    owner_role: Backend Engineer
+    owner_agent: coordinator
+    base_sha: 6807dfb45741c1d644b17ba3a82806095b411211
+    worktree: .
+    branch: main
+    allowed_paths:
+    - tgfarm/pipeline.py
+    - tests/test_s8_collector_outcome_journal.py
+    depends_on: []
+    blocked_by: []
+    p_refs: []
+    acceptance: >
+      Строка `s8_analytics` в журнале несёт `dzen_status`/`dzen_reason` и
+      `vk_status`/`vk_reason` при заблокированном сборе и `dzen_saved`/`vk_saved`
+      при успешном; `None`-причины не пишутся; помощник берёт только названные
+      ключи, а не весь payload; исключение этапа по-прежнему пишет только `meta`.
+    test_commands:
+    - python -m pytest -q tests/test_s8_collector_outcome_journal.py
+    - python -m pytest -q tests/test_pipeline_stage_counters.py tests/test_pipeline.py
+    review_status: SELF_CHECKED_BY_COORDINATOR
+    integration_status: INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    tool_calls_used: null
+    started_at: '2026-12-11T03:40:00+00:00'
+    updated_at: '2026-12-11T04:05:00+00:00'
+    completed_at: '2026-12-11T04:05:00+00:00'
+    evidence:
+    - 'OBSERVED (read-only): 5 последних строк `s8_analytics` несут только `{"counters": "partial", "unmeasured": ["items_in"]}` — ни одного слова о причине.'
+    - 'OBSERVED (read-only): `post_stats` — dzen 17 строк на 9 постов, все views=0; vk 0 строк при 676 опубликованных; telegram 7 строк, последний замер 2026-10-10.'
+    - 'RED→GREEN: tests/test_s8_collector_outcome_journal.py — 4 падали на `no attribute _collector_outcome_meta`, после правки 5 passed (включая тик).'
+    - 'SEAM: `grep -rn _collector_outcome_meta tgfarm/` → определение и два вызова (цикл и `_metrics_learning_tick`), а не только определение.'
+    - 'TEST_VERIFIED: 126 passed на tests/test_s8_collector_outcome_journal.py + test_pipeline_stage_counters.py + test_pipeline.py + test_farm_stall_alert.py + test_s3_route_journal.py.'
+    - 'UNKNOWN: живой строки с диагнозом нет — ферма не перезапускалась; OBSERVED появится после пуска владельцем.'
+    next_action: 'Closed по коду. Причина starvation `post_stats` теперь будет в журнале первого же живого цикла.'
+
+  - id: P45-A
+    title: Name the gate that holds the gated queue, not the one that is switched off
+    description: >
+      `_queue_backlog_alerts` говорило «N постов ожидают редакционного одобрения»
+      для любой очереди `gated`. Живой замер 2026-12-11: 638 `gated`, все в
+      `vk_misc_ru`, `TGFARM_APPROVAL_REQUIRED=false`, и все 60 последних строк
+      `publish_tick` несут `reason: gated` с `gates: {daily_cap: …}`. То есть
+      алерт называл выключенного держателя (одобрение) и молчал о настоящем
+      (дневной кап площадки 3/день). Дополнительно: из 638 постов 196 старше 30
+      дней, 442 — 14–30 дней, и ни у одного нет `scheduled_at`; счётчик строк не
+      отличал «занято» от «не разгружается». Задача — брать причину из журнала
+      (`publish_tick` → `decision.gates`) и называть возраст головы очереди.
+    priority: high
+    category: observability
+    status: INTEGRATED
+    owner_role: Backend Engineer
+    owner_agent: coordinator
+    base_sha: 7cd7337b786629502c562d58dbd365c1d9b49711
+    worktree: .
+    branch: main
+    allowed_paths:
+    - tgfarm/pipeline.py
+    - tests/test_queue_backlog_alerts.py
+    - tests/test_farm_stall_alert.py
+    depends_on: []
+    blocked_by: []
+    p_refs: []
+    acceptance: >
+      При `approval_required=False` сообщение не содержит «одобрен» и называет
+      гейт, который записал последний тик; при `approval_required=True` —
+      наоборот; возраст головы очереди попадает в сообщение, когда известен;
+      вызов из `collect_alerts` передаёт и гейт, и возраст (тест шва).
+    test_commands:
+    - python -m pytest -q tests/test_queue_backlog_alerts.py
+    - python -m pytest -q tests/test_farm_stall_alert.py
+    review_status: SELF_CHECKED_BY_COORDINATOR
+    integration_status: INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    tool_calls_used: null
+    started_at: '2026-12-11T12:10:00+00:00'
+    updated_at: '2026-12-11T12:35:00+00:00'
+    completed_at: '2026-12-11T12:35:00+00:00'
+    evidence:
+    - 'OBSERVED (read-only): 638 gated, все vk_misc_ru, approval_required=False, primary_vk_daily_cap=3, queue_backlog_alert_threshold=600, editorial_backlog_alert_threshold=50.'
+    - 'OBSERVED (read-only): 60 последних `publish_tick` — reason=gated, gates={daily_cap: 12000}; newest 2026-11-17 07:37.'
+    - 'OBSERVED (read-only): возраст gated — 196 старше 30 дн., 442 в 14–30 дн., 0 моложе 7 дн.; 638 из 638 без `scheduled_at`.'
+    - 'RED→GREEN: 3 теста упали на `unexpected keyword argument approval_required`; после правки 7 passed; плюс тест шва в test_farm_stall_alert.py — 13 passed в файле.'
+    - 'TEST_VERIFIED: 146 passed на test_queue_backlog_alerts + test_farm_stall_alert + test_diagnostics + test_pipeline + test_pipeline_stage_counters + test_smart_farm.'
+    - 'SEAM: `grep -rn _last_gated_gate_counts tgfarm/` → определение + вызов в collect_alerts; `editorial_review_backlog` не читается ни одним потребителем UI/API, менять их не требуется.'
+    - 'UNKNOWN: живое сообщение алерта не наблюдалось — процесс не перезапускался (AGENTS.md §1).'
+    next_action: 'Closed по коду. Следующий замер — после пуска владельцем.'

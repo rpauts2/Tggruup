@@ -482,6 +482,34 @@ def _ai_budget_alert(
     return None
 
 
+def _last_gated_gate_counts() -> dict[str, int]:
+    """The gates the most recent publish tick reported, straight from the journal.
+
+    A backlog alert that cannot name why the queue is not moving is only a
+    counter. The tick already writes the answer (`_publish_decision` →
+    `decision.gates`), so this reads it back instead of re-deriving it; an
+    unreadable journal yields `{}` and the alert falls back to its generic
+    wording rather than inventing a reason.
+    """
+    try:
+        decision = last_publish_decision() or {}
+    except Exception:  # noqa: BLE001 - a status read must not fail on telemetry
+        log.debug("could not read the last publish decision for the backlog alert")
+        return {}
+    gates = decision.get("gates")
+    if not isinstance(gates, dict):
+        return {}
+    out: dict[str, int] = {}
+    for name, count in gates.items():
+        try:
+            value = int(count)
+        except (TypeError, ValueError):
+            continue
+        if value:
+            out[str(name)] = value
+    return out
+
+
 def _queue_backlog_alerts(
     scheduled_count: int,
     gated_count: int,
@@ -489,8 +517,27 @@ def _queue_backlog_alerts(
     live: bool,
     scheduled_threshold: int,
     gated_threshold: int,
+    approval_required: bool | None = None,
+    holding_gates: dict[str, int] | None = None,
+    oldest_waiting_age_days: float | None = None,
 ) -> list[dict]:
-    """Report a growing publication queue without leaking post content."""
+    """Report a growing publication queue without leaking post content.
+
+    The gated half used to say "ожидают редакционного одобрения" for every row,
+    and that sentence was wrong in the only state the live base has ever been in
+    (measured 2026-12-11): 638 gated posts, `TGFARM_APPROVAL_REQUIRED=false`, and
+    the last 60 `publish_tick` rows all naming `gates: {daily_cap: …}`. A reader
+    who trusts the message goes looking for an approval queue that is switched
+    off, while the real holder — the platform's daily cap — stays unnamed.
+
+    So the message names the approval queue only when approval is what holds the
+    posts (`approval_required`), prefers the gate the publish tick actually
+    journalled (`holding_gates`), and says how long the head of the queue has
+    been waiting when that is known: 638 rows piling up is "busy", 638 rows with
+    a 39-day-old head is "not draining", and the count alone cannot tell them
+    apart. Every argument after `gated_threshold` is optional so a caller that
+    knows nothing keeps the old shape rather than receiving an invented reason.
+    """
     if not live:
         return []
     alerts: list[dict] = []
@@ -512,12 +559,50 @@ def _queue_backlog_alerts(
         alerts.append({
             "level": "warning",
             "code": "editorial_review_backlog",
-            "message": (
-                f"{gated} постов ожидают редакционного одобрения (порог {gated_limit}). "
-                "Проверьте очередь проверки и качество черновиков."
+            "message": _gated_backlog_message(
+                gated,
+                gated_limit,
+                approval_required=approval_required,
+                holding_gates=holding_gates,
+                oldest_waiting_age_days=oldest_waiting_age_days,
             ),
         })
     return alerts
+
+
+def _gated_backlog_message(
+    gated: int,
+    limit: int,
+    *,
+    approval_required: bool | None,
+    holding_gates: dict[str, int] | None,
+    oldest_waiting_age_days: float | None,
+) -> str:
+    """One sentence that names the holder of the queue, not a guess at it."""
+    if approval_required:
+        head = f"{gated} постов ожидают редакционного одобрения (порог {limit})"
+        tail = "Проверьте очередь проверки и качество черновиков."
+    else:
+        gates = {
+            str(name): int(count)
+            for name, count in (holding_gates or {}).items()
+            if int(count)
+        }
+        head = f"{gated} постов стоят в очереди публикации (порог {limit})"
+        if gates:
+            named = ", ".join(f"{name} — {count}" for name, count in sorted(gates.items()))
+            tail = (
+                f"Последний тик публикации назвал причину: {named}. "
+                "Согласование не требуется — очередь держит площадка, а не человек."
+            )
+        else:
+            tail = (
+                "Согласование не требуется (TGFARM_APPROVAL_REQUIRED выключен): "
+                "посты ждут слота публикации, а не проверки."
+            )
+    if oldest_waiting_age_days is not None and oldest_waiting_age_days > 0:
+        head += f"; самый старый ждёт {int(oldest_waiting_age_days)} дн."
+    return f"{head}. {tail}"
 
 
 def _publication_liveness_alert(
@@ -1051,6 +1136,13 @@ def collect_alerts(now: datetime | None = None) -> list[dict]:
         live=bool(getattr(settings, "live", False)),
         scheduled_threshold=getattr(settings, "queue_backlog_alert_threshold", 100),
         gated_threshold=getattr(settings, "editorial_backlog_alert_threshold", 50),
+        approval_required=bool(getattr(settings, "approval_required", False)),
+        holding_gates=_last_gated_gate_counts(),
+        oldest_waiting_age_days=(
+            (current - oldest_waiting).total_seconds() / 86400
+            if oldest_waiting is not None
+            else None
+        ),
     ))
     if stuck:
         alerts.append(

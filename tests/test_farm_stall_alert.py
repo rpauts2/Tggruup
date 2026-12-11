@@ -249,3 +249,55 @@ def test_collect_alerts_counts_enabled_channels_from_the_database(farm, monkeypa
     codes = [a["code"] for a in pipeline.collect_alerts(NOW)]
 
     assert "farm_stalled" not in codes
+
+
+def test_the_backlog_alert_reads_the_gate_the_publish_tick_journalled(farm, monkeypatch):
+    """Seam: `collect_alerts` passes the tick's own reason, not a guess.
+
+    A gated queue whose only refusal is the platform's daily cap must not be
+    described to the operator as waiting for approval. The gate is already in the
+    journal (`publish_tick` → `decision.gates`), so the alert has to read it.
+    """
+    from tgfarm.db.models import Channel, PipelineRun, Post
+
+    monkeypatch.setattr(
+        pipeline,
+        "get_settings",
+        lambda: _settings_for_alerts(
+            approval_required=False,
+            queue_backlog_alert_threshold=10**6,
+            editorial_backlog_alert_threshold=1,
+        ),
+    )
+    with farm() as session:
+        session.add(Channel(id="vk_misc_ru", platform="vk", enabled=True))
+        for index in range(3):
+            session.add(
+                Post(
+                    public_id=f"gated-{index}",
+                    channel_id="vk_misc_ru",
+                    hook="хук",
+                    body="тело",
+                    status="gated",
+                    created_at=NOW - timedelta(days=39 - index),
+                )
+            )
+        session.add(
+            PipelineRun(
+                run_id="tick-gate",
+                stage="publish_tick",
+                status="ok",
+                created_at=NOW - timedelta(hours=1),
+                meta={"decision": {"reason": "gated", "gates": {"daily_cap": 3}}},
+            )
+        )
+        session.commit()
+
+    alerts = pipeline.collect_alerts(NOW)
+    backlog = [a for a in alerts if a["code"] == "editorial_review_backlog"]
+
+    assert backlog, [a["code"] for a in alerts]
+    message = backlog[0]["message"]
+    assert "daily_cap" in message, message
+    assert "одобрен" not in message, message
+    assert "39" in message, message
