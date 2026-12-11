@@ -24,6 +24,17 @@ class ProviderRateLimited(ProviderUnavailable):
         self.retry_after = retry_after
 
 
+class ProviderBusy(ProviderRateLimited):
+    """The provider is momentarily busy, not out of quota and not broken.
+
+    Gateways in front of free catalogues answer "service is busy, try again in
+    a moment" — sometimes as a 200 with an error envelope, sometimes as a 503.
+    It is backpressure with a short fuse, so it is retried inside the call and
+    deliberately does **not** count toward the circuit breaker or park the
+    provider: both of those turn one busy moment into a dead stage.
+    """
+
+
 class QualityRejected(TgfarmError):
     """Content failed a quality gate."""
 

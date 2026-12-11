@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlparse
 
-from tgfarm.core.errors import ProviderRateLimited, ProviderUnavailable
+from tgfarm.core.errors import ProviderBusy, ProviderRateLimited, ProviderUnavailable
 from tgfarm.core.logging import get_logger
 from tgfarm.core.ratelimit import RATE
 from tgfarm.core.settings import get_settings
@@ -214,6 +214,18 @@ class _Anthropic(_Provider):
         if resp.status_code != 200:
             raise ProviderUnavailable(f"anthropic {resp.status_code}: {resp.text[:200]}")
         data = resp.json()
+        # A proxied Anthropic endpoint can answer 200 with an error envelope
+        # too. Without this it "succeeded" with empty text, which S4 stores as
+        # an empty draft — a silent failure reported as a generation.
+        envelope = _envelope_error(data)
+        if envelope is not None:
+            code, message = envelope
+            busy = code in _BUSY_CODES
+            record_stat(self.name, "envelope_busy" if busy else "envelope_error")
+            raise _envelope_failure(code, message, _retry_after(resp, default=None))
+        if not isinstance(data, dict) or not data.get("content"):
+            record_stat(self.name, "malformed_200")
+            raise ProviderUnavailable(f"anthropic: 200 without content: {resp.text[:160]}")
         chunks = [b.get("text", "") for b in data.get("content", []) if b.get("type") == "text"]
         record_stat(self.name, "tokens_out", float(data.get("usage", {}).get("output_tokens", 0)))
         return "\n".join(chunks)
@@ -246,6 +258,72 @@ def _retry_after(resp: Any, *, default: float | None) -> float | None:
         record_stat("resilience", "retry_after_honoured")
         return parsed
     return default
+
+
+#: Envelope codes that mean "ask again shortly", not "this is broken". A
+#: gateway in front of a free catalogue answers these with HTTP 200 and no
+#: `choices`, so a status-code-only client reads them as a malformed success.
+_BUSY_CODES = frozenset(
+    {
+        "upstream_busy",
+        "service_busy",
+        "server_busy",
+        "model_busy",
+        "busy",
+        "overloaded",
+        "capacity",
+        "rate_limited",
+        "rate_limit_exceeded",
+        "too_many_requests",
+    }
+)
+
+#: How long to wait when a busy envelope carries no `Retry-After`. The gateway's
+#: own wording is "in a moment"; two seconds is a moment, and the call budget
+#: (20 s by default) still fits several of them.
+_BUSY_DEFAULT_WAIT_S = 2.0
+
+
+def _envelope_error(data: Any) -> tuple[str, str] | None:
+    """`(code, message)` when a 200 body is an error envelope, else None.
+
+    Some gateways keep the transport honest (200 = "I processed your request")
+    and report the failure in the body — `{"error": {"code": 200-ish}}`,
+    `{"success": false, "msg": ...}`, `{"code": -1, "message": ...}`. Reading
+    only `status_code` turns that into a `KeyError` on `choices`, which is how
+    one busy upstream dragged a whole stage offline instead of retrying.
+    """
+    if not isinstance(data, dict) or "choices" in data:
+        return None
+
+    err = data.get("error")
+    if isinstance(err, dict):
+        code = str(err.get("code") or err.get("type") or "").strip().lower()
+        message = str(err.get("message") or "")
+        return code or "error", message
+    if isinstance(err, str) and err.strip():
+        return err.strip().lower(), err.strip()
+    if data.get("success") is False:
+        code = str(data.get("code") or data.get("status") or "failed").strip().lower()
+        return code or "failed", str(data.get("msg") or data.get("message") or "")
+    code_value = data.get("code")
+    if isinstance(code_value, int) and code_value not in (0, 200):
+        return str(code_value), str(data.get("msg") or data.get("message") or "")
+    return None
+
+
+def _envelope_failure(code: str, message: str, wait: float | None) -> Exception:
+    """The exception an error envelope actually deserves.
+
+    A busy code is backpressure: the outer call loop sleeps `retry_after` and
+    asks again, which is exactly "please try again in a moment". Anything else
+    (unknown model, malformed body) is a single response, so the walk moves to
+    the next candidate without parking the provider.
+    """
+    detail = f"envelope {code or 'error'}: {message[:160]}"
+    if code in _BUSY_CODES:
+        return ProviderBusy(detail, retry_after=wait or _BUSY_DEFAULT_WAIT_S)
+    return ProviderUnavailable(detail)
 
 
 def _server_error(detail: str, wait: float | None) -> Exception:
@@ -369,6 +447,11 @@ class _OpenAI(_Provider):
             headers["Authorization"] = f"Bearer {self._key}"
 
         last_error: Exception | None = None
+        #: True only when a real 429 said "out of quota". A busy *envelope* is
+        #: also a `ProviderRateLimited` (so the caller sleeps and retries), but
+        #: it must not park the whole provider for a minute: the gateway is
+        #: healthy and its other models are the answer.
+        quota_exhausted = False
         for candidate in candidates:
             if deadline is not None and res.now() >= deadline:
                 # Out of budget. Starting a request the cycle cannot wait for
@@ -414,6 +497,7 @@ class _OpenAI(_Provider):
                     last_error = ProviderRateLimited(
                         f"{self.name} 429 on {candidate}", retry_after=wait
                     )
+                    quota_exhausted = True
                     break  # next candidate; this one is out of quota
                 if resp.status_code in (401, 402, 403):
                     body_text = resp.text.lower()
@@ -455,8 +539,13 @@ class _OpenAI(_Provider):
                         # the only way a 503 with a header changes behaviour
                         # while we are still walking the catalogue.
                         self._model_cooldown[candidate] = res.now() + wait
-                    last_error = _server_error(
-                        f"{self.name} {resp.status_code} on {candidate}", wait
+                    last_error = (
+                        ProviderBusy(
+                            f"{self.name} {resp.status_code} on {candidate}",
+                            retry_after=wait or _BUSY_DEFAULT_WAIT_S,
+                        )
+                        if wait is None
+                        else _server_error(f"{self.name} {resp.status_code} on {candidate}", wait)
                     )
                     break  # next candidate
                 if resp.status_code == 400 and attempt_json and "response_format" in body:
@@ -469,6 +558,40 @@ class _OpenAI(_Provider):
                     )
                     break  # unknown model id — try the next one
                 data = resp.json()
+                envelope = _envelope_error(data)
+                if envelope is not None:
+                    code, message = envelope
+                    busy = code in _BUSY_CODES
+                    record_stat(
+                        self.name, "envelope_busy" if busy else "envelope_error"
+                    )
+                    record_stat(
+                        f"{self.name}:{candidate}",
+                        "envelope_busy" if busy else "envelope_error",
+                    )
+                    wait = _retry_after(resp, default=None)
+                    if busy:
+                        # A momentary upstream, not a dead model: do not park
+                        # the candidate or the provider. Keep the last error so
+                        # a single-model call reports the real reason and the
+                        # outer loop can sleep `retry_after` and ask again.
+                        last_error = _envelope_failure(code, message, wait)
+                        break  # next candidate; a lone one surfaces as retryable
+                    # Not busy: this candidate is unusable for now, the gateway
+                    # is not. Park only it and keep walking the catalogue.
+                    self._model_cooldown[candidate] = res.now() + (wait or 300.0)
+                    last_error = _envelope_failure(code, message, wait)
+                    break
+                if not isinstance(data, dict) or not data.get("choices"):
+                    # A 200 that is neither a completion nor a recognised error
+                    # envelope is still one bad body, not a dead gateway: move
+                    # to the next candidate instead of raising `KeyError` out of
+                    # the whole stage.
+                    record_stat(self.name, "malformed_200")
+                    last_error = ProviderUnavailable(
+                        f"{self.name}: 200 without choices on {candidate}"
+                    )
+                    break
                 if not model and candidate in self._models:
                     self._model_index = self._models.index(candidate)
                     self._model = candidate
@@ -476,12 +599,20 @@ class _OpenAI(_Provider):
                     self.name, "tokens_out", float(data.get("usage", {}).get("completion_tokens", 0))
                 )
                 record_stat(f"{self.name}:{candidate}", "calls")
-                return data["choices"][0]["message"]["content"]
+                try:
+                    return data["choices"][0]["message"]["content"]
+                except (KeyError, IndexError, TypeError):
+                    record_stat(self.name, "malformed_200")
+                    last_error = ProviderUnavailable(
+                        f"{self.name}: malformed completion on {candidate}"
+                    )
+                    break
 
         if last_error is not None:
-            if isinstance(last_error, ProviderRateLimited):
-                # Every candidate is out of quota: park the provider for a
-                # minute so the client loop does not hammer it immediately.
+            if quota_exhausted:
+                # Every candidate answered 429: park the provider for a minute
+                # so the client loop does not hammer it immediately. A busy
+                # envelope deliberately does not set this — the gateway is up.
                 self._down = res.now() + 60
             raise last_error
         raise ProviderUnavailable(f"{self.name}: no usable model in the list")
@@ -971,8 +1102,12 @@ class LLMClient:
                         raise ProviderUnavailable("expected a JSON object")
             except ProviderRateLimited as exc:
                 last_error = exc
-                tripped = res.BREAKER.on_failure(provider.name)
-                record_stat(provider.name, "rate_limited_call")
+                # A busy upstream is backpressure, not a fault: counting it
+                # would let three "try again in a moment" answers open the
+                # breaker and turn a momentary hiccup into a dead stage.
+                busy = isinstance(exc, ProviderBusy)
+                tripped = False if busy else res.BREAKER.on_failure(provider.name)
+                record_stat(provider.name, "provider_busy" if busy else "rate_limited_call")
                 self._resolved = None
                 refused.add(provider.name)
                 told = max(0.0, float(getattr(exc, "retry_after", 0.0) or 0.0))
