@@ -175,6 +175,39 @@ def _record(run_id: str, stage: str, status: str, items_in: int | None = None, i
         log.error("could not record pipeline run %s/%s", run_id, stage)
 
 
+#: The keys `s8_analytics.run()` answers with when it collected nothing. Named
+#: here, not copied from the dict, so a new answer has to be added deliberately:
+#: a whole payload in the journal would grow with every field the stage returns.
+_COLLECTOR_OUTCOME_KEYS = (
+    "dzen_status",
+    "dzen_reason",
+    "vk_status",
+    "vk_reason",
+    "dzen_saved",
+    "vk_saved",
+)
+
+
+def _collector_outcome_meta(value: object) -> dict:
+    """The collector diagnosis, ready for the journal row.
+
+    Live base 2026-12-11: every `s8_analytics` row carried only
+    `{"counters": "partial", ...}` while `post_stats` covered 16 of 766 published
+    posts and all 17 Dzen rows had views=0. The stage knew why — it returns a
+    status and a reason per platform — but the row never received them, so the
+    matrix could only call it "голодно". A `None` reason is dropped: "collected"
+    needs no explanation and an empty string in the journal reads like one.
+    """
+    if not isinstance(value, dict):
+        return {}
+    out: dict = {}
+    for key in _COLLECTOR_OUTCOME_KEYS:
+        if key not in value or value[key] is None:
+            continue
+        out[key] = value[key]
+    return out
+
+
 def _stage_meta(meta: dict | None, timer: StageTimer) -> dict:
     """Caller metadata plus the sub-stage breakdown the headline counters hide.
 
@@ -206,7 +239,14 @@ async def _journal(*args: object, **kwargs: object) -> None:
         pass
 
 
-async def _stage(result: CycleResult, name: str, coro, *, meta: dict | None = None) -> object:
+async def _stage(
+    result: CycleResult,
+    name: str,
+    coro,
+    *,
+    meta: dict | None = None,
+    meta_of: Callable[[object], dict] | None = None,
+) -> object:
     """Run one stage, record its outcome, and never let it kill the cycle.
 
     `coro` must be an async callable taking no arguments. The counters written to
@@ -214,6 +254,12 @@ async def _stage(result: CycleResult, name: str, coro, *, meta: dict | None = No
     numbers from the timers the stage opens inside itself, including the ones that
     exit on a worker thread. `duration_ms` has always been this outer timer's own
     wall time, so it already covers work the stage does outside its sub-timers.
+
+    `meta_of` is for stages that return their own diagnosis rather than taking one:
+    `s8_analytics.run()` answers why each platform collected nothing, and that
+    answer used to die at the `return` because only the counters reached the row.
+    It is applied to the stage's return value, so it can only say what the stage
+    actually measured — an exception path still journals `meta` alone.
 
     Isolation means a failed stage does not stop the other stages; it does not
     mean the cycle is unkillable. A cancellation is journalled on the way out and
@@ -236,9 +282,12 @@ async def _stage(result: CycleResult, name: str, coro, *, meta: dict | None = No
             "items_out": timer.reported_out,
             **payload,
         }
+        row_meta = dict(meta or {})
+        if meta_of is not None:
+            row_meta.update(meta_of(value) or {})
         await to_thread(
             _record, result.run_id, name, "ok",
-            timer.reported_in, timer.reported_out, timer.duration_ms, None, _stage_meta(meta, timer),
+            timer.reported_in, timer.reported_out, timer.duration_ms, None, _stage_meta(row_meta, timer),
         )
         return value
     except asyncio.CancelledError:
@@ -1770,7 +1819,12 @@ async def run_cycle(
     await _stage(result, "s9_crosspost", s9_growth.run_crossposts)
 
     # ---------------------------------------------------------- S8 analytics
-    await _stage(result, "s8_analytics", s8_analytics.run)
+    await _stage(
+        result,
+        "s8_analytics",
+        s8_analytics.run,
+        meta_of=_collector_outcome_meta,
+    )
 
     # ---------------------------------------------------------- S12 learning
     await _stage(result, "s12_learning", s12_learning.run)
@@ -2586,7 +2640,15 @@ async def _metrics_learning_tick() -> dict:
         try:
             value = await call()
             out[stage] = value if isinstance(value, dict) else {"value": value}
-            await to_thread(_record, run_id, stage, "ok", items_out=len(out[stage]))
+            # The tick is the job that actually collects metrics on this farm
+            # (measured 2026-11-22: `s8_analytics` rows carry the counters and
+            # nothing else). Without this the cycle row is the only one that
+            # could explain a starving `post_stats`, and it is the one that runs
+            # least often under the cycle timeout.
+            tick_meta = _collector_outcome_meta(value) if stage == "s8_analytics" else {}
+            await to_thread(
+                _record, run_id, stage, "ok", items_out=len(out[stage]), meta=tick_meta
+            )
         except Exception as exc:  # noqa: BLE001 - one unread platform must not stop learning
             message = redact_sensitive_text(f"{type(exc).__name__}: {exc}", limit=300)
             out[stage] = {"error": message}

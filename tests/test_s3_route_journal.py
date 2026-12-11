@@ -26,7 +26,7 @@ class _FakeStage:
 
 
 def _noop_stage_factory(seen: dict):
-    async def stage(result, name, coro, *, meta=None):
+    async def stage(result, name, coro, *, meta=None, **kwargs):
         seen[name] = meta
         try:
             return await coro()
