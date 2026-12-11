@@ -62,14 +62,17 @@ def recent_vk_posts(days: int = 14, limit: int = 100) -> list[tuple[str, str]]:
         return list(seen.items())
 
 
-def attributable_vk_posts(days: int = 14, limit: int = 100) -> int:
-    """How many VK publications could be measured right now, id included or not.
+def attributable_vk_posts() -> int:
+    """The whole VK backlog: every posted publication that carries a wall id.
 
-    The sampling window is a budget, not a fact about the farm: live data has
-    375 posted VK rows with a wall id while one run looks at 100 of the last 14
-    days. The gap has to be visible or "saved: 0" reads as "nothing to measure".
+    This is deliberately *not* filtered by the sampling window. Live data
+    (2026-12-11) has 676 posted VK rows with a wall id, but the newest is
+    2026-11-17 - the wall has been idle longer than the 14-day scan. Filtering
+    this count by the same cutoff made an empty window answer 0 and read as
+    "nothing to measure" when the truth was "676 to measure, none inside the
+    window". ``recent_vk_posts`` reports what the scan saw; this reports what is
+    there to see.
     """
-    cutoff = datetime.now(UTC) - timedelta(days=max(1, days))
     with session_scope() as session:
         return int(
             session.execute(
@@ -78,11 +81,29 @@ def attributable_vk_posts(days: int = 14, limit: int = 100) -> int:
                     CrosspostLog.status == "posted",
                     CrosspostLog.remote_id.isnot(None),
                     CrosspostLog.remote_id != "",
-                    CrosspostLog.created_at >= cutoff,
                 )
             ).scalar_one()
             or 0
         )
+
+
+def _empty_window_reason(days: int, attributable: int) -> str:
+    """Say whether an empty window means "nothing" or "measured 0 of many".
+
+    ``attributable`` is the whole backlog, not the window, so the two cases are
+    distinguishable: a farm that never posted to VK vs a wall that went idle
+    with hundreds of unmeasured publications still sitting in the log.
+    """
+    if attributable:
+        return (
+            f"за последние {days} дней нет опубликованных записей ВК с remote id; "
+            f"измерено 0 из {attributable} сопоставимых публикаций в базе "
+            f"(окно {days} дн. пустое, хвост не бэкфилится)"
+        )
+    return (
+        f"за последние {days} дней нет опубликованных записей ВК с remote id "
+        f"и в базе нет сопоставимых публикаций: нечего измерять"
+    )
 
 
 def _items(payload: Any) -> list[dict[str, Any]]:
@@ -162,17 +183,17 @@ async def collect_and_record(*, days: int = 14, limit: int = 100) -> dict[str, A
         }
 
     posts = recent_vk_posts(days=days, limit=limit)
-    attributable = attributable_vk_posts(days=days, limit=limit)
+    attributable = attributable_vk_posts()
+    scanned = len(posts)
     if not posts:
         return {
             "status": "empty",
             "checked": 0,
             "saved": 0,
+            "scanned": 0,
             "attributable": attributable,
-            "reason": (
-                f"за последние {days} дней нет опубликованных записей ВК с remote id "
-                f"(сопоставимых публикаций в базе: {attributable})"
-            ),
+            "window_days": days,
+            "reason": _empty_window_reason(days, attributable),
             "skipped": "no recent vk publications",
         }
     by_remote = {remote: public_id for public_id, remote in posts}
@@ -193,8 +214,10 @@ async def collect_and_record(*, days: int = 14, limit: int = 100) -> dict[str, A
                     "status": "collected" if saved else "blocked",
                     "checked": checked,
                     "saved": saved,
+                    "scanned": scanned,
                     "unattributed": unattributed,
                     "attributable": attributable,
+                    "window_days": days,
                     "planned": len(wall_ids),
                     "errors": errors,
                     "reason": (
@@ -231,8 +254,10 @@ async def collect_and_record(*, days: int = 14, limit: int = 100) -> dict[str, A
         "status": "collected" if saved else ("failed" if errors else "empty"),
         "checked": checked,
         "saved": saved,
+        "scanned": scanned,
         "unattributed": unattributed,
         "attributable": attributable,
+        "window_days": days,
         "planned": len(wall_ids),
         "errors": errors,
     }
