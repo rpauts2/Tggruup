@@ -2769,3 +2769,53 @@ tasks:
     - 'SEAM: `grep -rn _last_gated_gate_counts tgfarm/` → определение + вызов в collect_alerts; `editorial_review_backlog` не читается ни одним потребителем UI/API, менять их не требуется.'
     - 'UNKNOWN: живое сообщение алерта не наблюдалось — процесс не перезапускался (AGENTS.md §1).'
     next_action: 'Closed по коду. Следующий замер — после пуска владельцем.'
+
+  - id: P46-A
+    title: Preserve partial S4 draft counts in the S3 journal
+    description: >
+      If a later cluster raises during S4, `_stage` returns `None` and the S3
+      journal used to report zero drafts even when earlier clusters had already
+      persisted drafts. Keep the collected IDs across the coroutine boundary and
+      report the truthful partial count. Reconcile the stale S4 log note with
+      read-only evidence; do not claim historical cancellations are logic bugs.
+    priority: high
+    category: observability
+    status: INTEGRATED
+    owner_role: Backend Engineer
+    owner_agent: coordinator
+    base_sha: ed0b28f6cdd9ee6e8b3759c848ee19d025cd6728
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/pipeline.py
+      - tests/test_s3_route_journal.py
+      - docs/READINESS_MATRIX.md
+      - docs/orchestration/queue.yaml
+    depends_on: []
+    blocked_by: []
+    p_refs: []
+    acceptance: >
+      When cluster 1 returns two saved draft IDs and cluster 2 raises, the real
+      cycle records S4 as failed and the S3 metadata still reports two drafts.
+      Readiness notes distinguish historical logs, database outcomes, code/test
+      verification, and unknown live effect.
+    test_commands:
+      - 'NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_s3_route_journal.py'
+      - 'NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q'
+    review_status: SELF_CHECKED_BY_COORDINATOR
+    integration_status: INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    tool_calls_used: null
+    started_at: '2026-12-12T18:35:09+00:00'
+    updated_at: '2026-12-12T18:56:24+00:00'
+    completed_at: '2026-12-12T18:56:24+00:00'
+    evidence:
+      - 'RED: the regression failed with S4 RuntimeError and `drafts_generated=0`; expected 2 already returned IDs.'
+      - 'GREEN: tests/test_s3_route_journal.py — 4 passed.'
+      - 'TEST_VERIFIED: full suite — 4466 passed, 33 skipped, 4 xfailed, 0 failed (668.83s); compileall passed.'
+      - 'OBSERVED (read-only): farm_serve25.log has 128 historical S4 failure-duration lines (2026-11-04 through 2026-11-07); 73 stale-watchdog notices and 73 CancelledError traces. They are not proof of 128 logic failures.'
+      - 'OBSERVED (read-only SQLite URI file:tgfarm.db?mode=ro): s4_generate has 2983 ok, 2 cancelled, 0 error; last cycle 2026-11-22 07:44:30.'
+      - 'SEAM: created_ids now survives a later cluster exception and is read by the S3 journal; S4 is called once per cluster as before.'
+      - 'UNKNOWN: live effect of the existing call-budget fix; no cycle after 2026-11-22 was observed and no process was restarted.'
+    next_action: 'Closed in code. Live re-measurement remains owner-only after a later owner-started farm cycle.'

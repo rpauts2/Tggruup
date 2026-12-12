@@ -25,21 +25,22 @@ class _FakeStage:
         self.name = name
 
 
-def _noop_stage_factory(seen: dict):
-    async def stage(result, name, coro, *, meta=None, **kwargs):
-        seen[name] = meta
-        try:
-            return await coro()
-        except Exception:  # noqa: BLE001 - the cycle records failures itself
-            return None
-
-    return stage
-
-
-def _patch_cycle(monkeypatch, *, cluster_ids, drafts_per_cluster):
+def _patch_cycle(monkeypatch, *, cluster_ids, drafts_per_cluster, fail_cluster=None):
     """Make every stage but S4 a no-op, then run one real cycle."""
     seen: dict = {}
-    monkeypatch.setattr(pipeline, "_stage", _noop_stage_factory(seen))
+    stage_errors = {}
+    real_stage = pipeline._stage
+
+    async def recording_stage(result, name, coro, *, meta=None, **kwargs):
+        seen[name] = meta
+        value = await real_stage(result, name, coro, meta=meta, **kwargs)
+        stage_result = result.stages.get(name, {})
+        if not stage_result.get("ok", True):
+            stage_errors[name] = stage_result.get("error")
+        return value
+
+    seen["_stage_errors"] = stage_errors
+    monkeypatch.setattr(pipeline, "_stage", recording_stage)
     monkeypatch.setattr(pipeline, "to_thread", _passthrough)
     monkeypatch.setattr(pipeline, "_pending_cluster_ids", lambda _max: list(cluster_ids))
     monkeypatch.setattr(pipeline, "_passed_post_ids", lambda: [])
@@ -51,6 +52,8 @@ def _patch_cycle(monkeypatch, *, cluster_ids, drafts_per_cluster):
     ))
 
     async def run_cluster(cluster_id):
+        if cluster_id == fail_cluster:
+            raise RuntimeError("simulated cluster failure")
         return [f"{cluster_id}-{i}" for i in range(drafts_per_cluster)]
 
     monkeypatch.setattr(pipeline.s4_generation, "run", run_cluster)
@@ -97,6 +100,21 @@ def test_a_cycle_with_no_pending_clusters_still_names_routing(monkeypatch):
     assert "s3_route" in seen, sorted(seen)
     meta = seen["s3_route"] or {}
     assert meta.get("clusters_routed") == 0, meta
+
+
+def test_partial_s4_failure_keeps_the_drafts_already_created_in_the_s3_journal(monkeypatch):
+    seen = _patch_cycle(
+        monkeypatch,
+        cluster_ids=["c1", "c2"],
+        drafts_per_cluster=2,
+        fail_cluster="c2",
+    )
+
+    asyncio.run(pipeline.run_cycle(collect=False))
+
+    assert seen["_stage_errors"].get("s4_generate", "").startswith("RuntimeError:"), seen
+    meta = seen["s3_route"] or {}
+    assert meta.get("drafts_generated") == 2, meta
 
 
 def test_the_skip_count_comes_from_the_router_registry_not_a_second_pass(monkeypatch):

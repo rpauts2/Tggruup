@@ -1857,12 +1857,12 @@ async def run_cycle(
     # ------------------------------------------------------------ S4 generate
     cluster_ids = await to_thread(_pending_cluster_ids, max_clusters)
     generated: dict = {}
+    created_ids: list[str] = []
     if cluster_ids:
         async def _generate() -> dict:
-            created: list[str] = []
             for cluster_id in cluster_ids:
-                created.extend(await s4_generation.run(cluster_id))
-            return {"clusters": len(cluster_ids), "drafts": len(created)}
+                created_ids.extend(await s4_generation.run(cluster_id))
+            return {"clusters": len(cluster_ids), "drafts": len(created_ids)}
 
         generated = await _stage(result, "s4_generate", _generate) or {}
 
@@ -1882,7 +1882,10 @@ async def run_cycle(
         _route_row,
         meta={
             "clusters_routed": len(cluster_ids),
-            "drafts_generated": int(generated.get("drafts", 0) or 0),
+            # `_stage` returns None when a cluster raises. Preserve the drafts
+            # already persisted by earlier clusters instead of reporting a
+            # misleading zero for the whole S4 pass.
+            "drafts_generated": int(generated.get("drafts", len(created_ids)) or 0),
             "skipped": _route_skip_notes(cluster_ids),
         },
     )
