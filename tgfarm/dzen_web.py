@@ -21,6 +21,7 @@ import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from tgfarm.core.logging import get_logger
 from tgfarm.core.settings import get_settings
@@ -64,9 +65,9 @@ PUBLICATION_URL = re.compile(r"https://dzen\.ru/(?:a|media)/[^\s\"'<>]+")
 # remote_id, because `_wait_published` only recognised the absolute form. The
 # optional host keeps both spellings one regex, and `{6,}` rejects the editor's
 # own short path segments.
-PUBLICATION_REF = re.compile(r"(?:https?://dzen\.ru)?/(?:a|b)/([A-Za-z0-9_-]{6,})")
+PUBLICATION_REF = re.compile(r"/(?:a|b)/([A-Za-z0-9_-]{6,})")
 # A media story nests the slug under the publisher: `/media/<pub>/<slug>`.
-MEDIA_REF = re.compile(r"(?:https?://dzen\.ru)?/media/[^/]+/([A-Za-z0-9_-]{6,})")
+MEDIA_REF = re.compile(r"/media/[A-Za-z0-9_.-]{1,128}/([A-Za-z0-9_-]{6,})")
 
 # A Dzen "article" is the long-form surface; shorter pieces go out as a "post".
 # The cut mirrors S10's article floor (1200 chars) so the choice tracks the
@@ -130,7 +131,7 @@ def publication_url(text: str) -> str | None:
 
 
 def publication_ref(text: str | None) -> str | None:
-    """The per-article identifier in an absolute URL, a relative href or a slug.
+    """Extract a Dzen ID from an absolute URL, href or embedded link.
 
     ``/a/auXXXX``, ``https://dzen.ru/a/auXXXX`` and ``/media/<pub>/<slug>`` all
     name one article, and only the identifier survives being stored in a column —
@@ -138,7 +139,41 @@ def publication_ref(text: str | None) -> str | None:
     It returns ``None`` rather than a plausible guess for any other path.
     """
     value = str(text or "")
-    match = PUBLICATION_REF.search(value) or MEDIA_REF.search(value)
+    match = re.search(
+        r"(?:https?://dzen\.ru)?/(?:a|b)/([A-Za-z0-9_-]{6,})", value
+    ) or re.search(
+        r"(?:https?://dzen\.ru)?/media/[^/]+/([A-Za-z0-9_-]{6,})", value
+    )
+    return match.group(1) if match else None
+
+
+def _verified_publication_ref(text: str | None) -> str | None:
+    """Accept only an exact public Dzen material path or a plain article ID.
+
+    Browser hrefs and page URLs must pass this full-path check before they are
+    canonicalized. The legacy extractor remains available to the Studio reader,
+    but never acts as the publication evidence gate.
+    """
+    value = str(text or "").strip()
+    if re.fullmatch(r"[A-Za-z0-9_-]{6,}", value):
+        return value
+    try:
+        parsed = urlsplit(value)
+        hostname = (parsed.hostname or "").lower()
+        port = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme or parsed.netloc:
+        if (
+            parsed.scheme.lower() != "https"
+            or hostname != PUBLIC_HOST
+            or parsed.username is not None
+            or parsed.password is not None
+            or port not in (None, 443)
+        ):
+            return None
+    path = parsed.path
+    match = PUBLICATION_REF.fullmatch(path) or MEDIA_REF.fullmatch(path)
     return match.group(1) if match else None
 
 
@@ -182,7 +217,7 @@ def pick_publication_ref(candidates: list[tuple[str, str]], title: str = "") -> 
     keyed: list[tuple[str, str]] = []
     seen: set[str] = set()
     for href, text in candidates:
-        ref = publication_ref(href)
+        ref = _verified_publication_ref(href)
         if ref and ref not in seen:
             seen.add(ref)
             keyed.append((ref, _title_key(text)))
@@ -961,18 +996,18 @@ class DzenWebPublisher:
         page is read as ``(href, visible text)`` pairs and resolved by
         ``pick_publication_ref`` instead of "the first absolute href": on the
         post-publish list page every article link is relative (``/a/auXXXX``) and
-        the older articles sit right next to ours. ``None`` means "published,
-        identifier unknown" — the caller still journals the success and S8 falls
-        back to the headline.
+        the older articles sit right next to ours. ``None`` means the UI did not
+        expose a verifiable article URL; S7 journals an unknown result and waits
+        for reconciliation before trusting it.
         """
         deadline = time.monotonic() + max(30, self.publish_timeout_s)
         while time.monotonic() < deadline:
             await self._wait_out_captcha(page)
-            url = publication_url(page.url)
-            if url:
+            reference = _verified_publication_ref(page.url)
+            if reference:
                 # Canonical, so a share link with a tracking query and the plain
-                # article address are stored — and matched — as one and the same.
-                return canonical_publication_url(publication_ref(url)) or url
+                # article address are stored - and matched - as one and the same.
+                return canonical_publication_url(reference)
             try:
                 links = await page.locator(
                     "a[href*='dzen.ru/a/'], a[href*='/a/'], a[href*='/b/'], a[href*='/media/']"
@@ -997,9 +1032,9 @@ class DzenWebPublisher:
                     # per-article URL on the publications list page.
                     if "state=published" in (page.url or ""):
                         return None
-                    url = publication_url(page.url)
-                    if url:
-                        return canonical_publication_url(publication_ref(url)) or url
+                    reference = _verified_publication_ref(page.url)
+                    if reference:
+                        return canonical_publication_url(reference)
             except Exception as exc:  # noqa: BLE001 - page is navigating
                 log.debug(
                     "дзен: страница публикации читается с ошибкой: %s",
@@ -1084,7 +1119,7 @@ class DzenWebPublisher:
         happened to be right for ``/a/<id>`` and wrong for a media story, where
         the slug is not the whole path.
         """
-        return publication_ref(url)
+        return _verified_publication_ref(url)
 
 
 __all__ = [

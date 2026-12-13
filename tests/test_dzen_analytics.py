@@ -7,12 +7,14 @@ from datetime import UTC, datetime
 
 from sqlalchemy import delete, select
 
-from tgfarm.db.models import ChannelStat, CrosspostLog, Post, PostStat
+from tgfarm.db.models import Channel, ChannelStat, CrosspostLog, Post, PostStat
 from tgfarm.db.session import session_scope
 from tgfarm.s3_router import _sample_angle
 from tgfarm.s8_analytics import angle_performance
 from tgfarm.s8_analytics.dzen_web import (
     DzenPublicationMetrics,
+    _headline_index,
+    _normalise_title,
     _to_int,
     parse_table_rows,
     publication_id,
@@ -125,6 +127,66 @@ def test_record_publication_metrics_matches_crosspost_and_skips_unchanged():
             if post is not None:
                 session.execute(delete(PostStat).where(PostStat.post_id == post.id))
                 session.execute(delete(Post).where(Post.id == post.id))
+
+
+def test_headline_index_only_includes_url_verified_dzen_posts():
+    """Title matching must not attribute metrics to a URL-less or invalid entry."""
+    suffix = _uid()
+    channel_id = f"dzen-evidence-{suffix}"
+    public_ids = {
+        name: f"dzen-{name}-{suffix}" for name in ("valid", "missing", "invalid")
+    }
+    hooks = {name: f"Уникальный заголовок {name} {suffix}" for name in public_ids}
+    with session_scope() as session:
+        session.add(Channel(id=channel_id, title="Дзен evidence", platform="dzen"))
+        session.flush()
+        session.add_all(
+            [
+                Post(
+                    public_id=public_ids[name], channel_id=channel_id, status="published",
+                    published_at=datetime.now(UTC), hook=hooks[name], body="Текст",
+                )
+                for name in public_ids
+            ]
+        )
+        session.flush()
+        session.add_all(
+            [
+                CrosspostLog(
+                    post_public_id=public_ids["valid"], platform="dzen", status="posted",
+                    url="https://dzen.ru/a/auVerifiedArticle123",
+                ),
+                CrosspostLog(
+                    post_public_id=public_ids["missing"], platform="dzen", status="posted",
+                    url=None,
+                ),
+                CrosspostLog(
+                    post_public_id=public_ids["invalid"], platform="dzen", status="posted",
+                    url="https://dzen.ru/profile/editor/create",
+                ),
+            ]
+        )
+        session.flush()
+        index = _headline_index(session)
+
+    try:
+        assert index.get(_normalise_title(hooks["valid"])) == [public_ids["valid"]]
+        assert _normalise_title(hooks["missing"]) not in index
+        assert _normalise_title(hooks["invalid"]) not in index
+    finally:
+        with session_scope() as session:
+            session.execute(
+                delete(CrosspostLog).where(
+                    CrosspostLog.post_public_id.in_(list(public_ids.values()))
+                )
+            )
+            posts = session.execute(
+                select(Post).where(Post.public_id.in_(list(public_ids.values())))
+            ).scalars().all()
+            for post in posts:
+                session.execute(delete(PostStat).where(PostStat.post_id == post.id))
+                session.execute(delete(Post).where(Post.id == post.id))
+            session.execute(delete(Channel).where(Channel.id == channel_id))
 
 
 def test_angle_performance_uses_ctr_and_read_through():

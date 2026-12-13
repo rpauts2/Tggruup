@@ -5,8 +5,8 @@ database): of 37 `posted` Dzen rows, 29 stored neither `remote_id` nor `url`.
 The browser publisher confirms "published" on a page whose article links are
 root-relative (`/a/auXXXX`), which the absolute-only extractor could not read,
 so the identifier was never learned — never merely dropped. Everything below
-therefore pins both halves: the id that now reaches the journal has to win, and
-the headline fallback has to keep working for the history that still has none.
+pins identifier and headline attribution for URL-verified materials. Historical
+rows without a material URL require reconciliation before attribution resumes.
 """
 
 from __future__ import annotations
@@ -75,6 +75,8 @@ def _seed(
     suffix = uuid4().hex[:8]
     channel_id = f"dz_{suffix}"
     public_id = f"dzstat{suffix}"
+    if url is None and status != "dry_run":
+        url = f"https://dzen.ru/a/{remote_id or ('au' + suffix)}"
     _seeded_channels.append(channel_id)
     with session_scope() as session:
         session.add(Channel(id=channel_id, title="Дзен", niche="tech", platform="dzen"))
@@ -132,6 +134,10 @@ def _metrics(
     )
 
 
+def _article_url(ref: str) -> str:
+    return f"https://dzen.ru/a/{ref}"
+
+
 def test_title_normalisation_and_prefix_rule():
     assert _normalise_title("«Заголовок» — с пунктуацией!") == "заголовок с пунктуацией"
     long_title = "Очень длинный заголовок статьи про технологии и людей сегодня"
@@ -154,6 +160,55 @@ def test_title_only_publication_is_matched_and_recorded():
         ).scalars().all()
     assert len(rows) == 1
     assert (rows[0].impressions, rows[0].opens, rows[0].views) == (1000, 120, 60)
+
+
+def test_an_invalid_studio_url_cannot_use_the_headline_fallback():
+    """Title similarity is usable only when Studio supplied a real article URL."""
+    hook = "A carefully written Dzen headline with well over forty characters of evidence"
+    _seed(hook, url="https://dzen.ru/a/auValidArticle123")
+    item = DzenPublicationMetrics(
+        url="https://dzen.ru/profile/editor/create",
+        remote_id=None,
+        title=hook,
+        impressions=1000,
+        opens=120,
+        views=60,
+        reactions=7,
+        comments=2,
+        forwards=1,
+    )
+
+    result = record_publication_metrics([item])
+
+    assert result["saved"] == 0
+    assert result["unmatched"] == 1
+    assert result["unmatched_samples"][0]["reason"] == "unverified_material_url"
+
+
+def test_a_url_less_journal_id_cannot_vouch_for_a_scraped_article():
+    """An opaque ID without its material URL is not a Dzen publication proof."""
+    public_id = _seed(
+        "A title that deliberately does not match the Studio material",
+        remote_id="auNoMaterialUrl",
+        url="",
+    )
+    item = _metrics(
+        "A completely different Studio headline with enough characters",
+        url=_article_url("auNoMaterialUrl"),
+        remote_id="auNoMaterialUrl",
+    )
+
+    result = record_publication_metrics([item])
+
+    assert result["saved"] == 0
+    assert result["unmatched"] == 1
+    with session_scope() as session:
+        rows = session.execute(
+            select(PostStat)
+            .join(Post, Post.id == PostStat.post_id)
+            .where(Post.public_id == public_id)
+        ).scalars().all()
+    assert rows == []
 
 
 def test_truncated_studio_title_still_matches():
@@ -283,7 +338,7 @@ def test_stored_id_separates_two_posts_with_the_same_title():
     assert refused["unmatched_samples"][0]["reason"] == "headline_ambiguous"
 
 
-def test_legacy_title_match_stores_the_id_for_the_next_run():
+def test_title_match_does_not_overwrite_a_different_verified_article_url():
     """A headline match is a one-time guess, not a permanent condition.
 
     A row published before the identifier was kept has NULL remote_id. Once the
@@ -298,14 +353,14 @@ def test_legacy_title_match_stores_the_id_for_the_next_run():
     first = record_publication_metrics([item])
     assert first["saved"] == 1
     assert first["matched_by_title"] == 1
-    assert first["remote_ids_stored"] == 1
-    stored = _row_ids(public_id)[0][1]
-    assert stored == item.url.rstrip("/").rsplit("/", 1)[-1]
+    assert first["remote_ids_stored"] == 0
+    stored = _row_ids(public_id)[0]
+    assert stored[1] is None
+    assert stored[2] is not None
 
     second = record_publication_metrics([item])
     assert second["unchanged"] == 1
-    assert second["matched_by_remote_id"] == 1
-    assert second["matched_by_title"] == 0
+    assert second["matched_by_title"] == 1
 
 
 def test_id_on_an_earlier_attempt_row_still_attributes():
@@ -337,6 +392,16 @@ def test_id_on_an_earlier_attempt_row_still_attributes():
 
 def _seed_log(public_id: str, status: str, *, remote_id: str | None = None, url: str | None = None) -> None:
     """One more journal row for an existing post (a retry, a confirmation)."""
+    if url is None and status == "posted":
+        with session_scope() as session:
+            previous_url = session.execute(
+                select(CrosspostLog.url).where(
+                    CrosspostLog.post_public_id == public_id,
+                    CrosspostLog.platform == "dzen",
+                    CrosspostLog.url.isnot(None),
+                ).order_by(CrosspostLog.id).limit(1)
+            ).scalar_one_or_none()
+        url = previous_url or f"https://dzen.ru/a/au{uuid4().hex[:16]}"
     with session_scope() as session:
         session.add(
             CrosspostLog(
@@ -440,11 +505,11 @@ def test_a_dry_run_followed_by_a_real_publish_is_attributed():
     """The guard is about never being sent, not about having been rehearsed."""
     hook = "Сначала суходо прогнанный, а потом всё же опубликованный материал"
     public_id = _seed(hook, status="dry_run")
-    _seed_log(public_id, "posted")
-
     item = _metrics(hook)
+    _seed_log(public_id, "posted", url=item.url)
     result = record_publication_metrics([item])
 
     assert result["saved"] == 1
-    assert result["matched_by_title"] == 1
+    assert result["matched_by_remote_id"] == 1
+    assert result["matched_by_title"] == 0
     assert result["remote_ids_stored"] == 1

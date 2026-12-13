@@ -106,6 +106,19 @@ def test_a_narrow_redesigned_row_is_still_measured():
     assert parsed[0].title == headline
 
 
+def test_a_root_relative_dzen_href_is_canonicalized_before_it_becomes_evidence():
+    headers = ["publication", "show", "comment", "like", "share"]
+    parsed, dropped, _listed = parse_rows(
+        [row("/a/auRootRelativeArticle", ["", "900", "2", "5", "1"])],
+        headers,
+    )
+
+    assert dropped == []
+    assert len(parsed) == 1
+    assert parsed[0].remote_id == "auRootRelativeArticle"
+    assert parsed[0].url == "https://dzen.ru/a/auRootRelativeArticle"
+
+
 def test_unusable_header_falls_back_to_the_legacy_positions():
     legacy = [
         row(
@@ -207,15 +220,15 @@ def _seed_dzen_post(hook: str, *, with_log: bool = True, remote_id: str | None =
                     platform="dzen",
                     status="posted",
                     remote_id=remote_id,
-                    url=f"https://dzen.ru/a/{remote_id}" if remote_id else None,
+                    url=f"https://dzen.ru/a/{remote_id or ('au' + suffix)}",
                     created_at=datetime.now(UTC),
                 )
             )
     return public_id
 
 
-def test_a_published_post_without_a_crosspost_row_is_still_attributable():
-    """The lost log row is a bookkeeping accident, not a reason to stay blind."""
+def test_a_published_post_without_material_evidence_is_not_attributed():
+    """A published label alone cannot claim a Studio article's measurements."""
     hook = "Рынок аренды подешевел впервые за три квартала по данным союза"
     public_id = _seed_dzen_post(hook, with_log=False)
     result = record_publication_metrics(
@@ -230,8 +243,9 @@ def test_a_published_post_without_a_crosspost_row_is_still_attributable():
             )
         ]
     )
-    assert result["saved"] == 1
-    assert result["unmatched"] == 0
+    assert result["saved"] == 0
+    assert result["unmatched"] == 1
+    assert result["unmatched_samples"][0]["reason"] == "headline_not_attributable"
     with session_scope() as session:
         post_id = session.execute(
             select(Post.id).where(Post.public_id == public_id)
@@ -239,8 +253,7 @@ def test_a_published_post_without_a_crosspost_row_is_still_attributable():
         rows = session.execute(
             select(PostStat).where(PostStat.post_id == post_id)
         ).scalars().all()
-    assert len(rows) == 1
-    assert rows[0].impressions == 900
+    assert rows == []
 
 
 def test_an_ambiguous_headline_is_named_as_ambiguity_not_as_absence():

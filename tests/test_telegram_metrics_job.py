@@ -352,6 +352,35 @@ async def test_a_read_with_nothing_visible_reports_its_reason(monkeypatch):
         _cleanup(channel_id, post_id)
 
 
+@pytest.mark.asyncio
+async def test_partial_coverage_and_missing_count_reach_the_scheduled_job_journal(monkeypatch):
+    _mode(monkeypatch)
+    _authorized(monkeypatch)
+    _spy_fetch(monkeypatch, reply={})
+    channel_id, post_id, _message_id, _chat_id = _seed_published_post(
+        with_channel_chat_id=True
+    )
+
+    try:
+        report = await pipeline._telegram_metrics_tick()
+
+        assert report["coverage"] == "partial"
+        assert report["missing_count"] == 1
+        with session_scope() as session:
+            row = session.execute(
+                select(PipelineRun)
+                .where(PipelineRun.stage == STAGE)
+                .order_by(PipelineRun.id.desc())
+                .limit(1)
+            ).scalar_one()
+
+        assert row.status == "partial"
+        assert row.meta["coverage"] == "partial"
+        assert row.meta["missing_count"] == 1
+    finally:
+        _cleanup(channel_id, post_id)
+
+
 # ----------------------------------------------------------------------- wording
 def test_telegram_is_no_longer_listed_as_only_reachable_by_hand():
     from tgfarm.s8_analytics import coverage

@@ -16,13 +16,12 @@ from __future__ import annotations
 import asyncio
 import re
 from datetime import UTC, datetime, timedelta
-from email.utils import parsedate_to_datetime
-from math import ceil
 from pathlib import Path
 from typing import Protocol
 
 from tgfarm.core.errors import AdapterNotConfigured
 from tgfarm.core.logging import get_logger
+from tgfarm.core.retry_after import retry_after_seconds_from_headers
 from tgfarm.core.security import redact_sensitive_text
 from tgfarm.core.schemas import CrosspostPayload, CrosspostResult
 from tgfarm.core.settings import get_settings
@@ -122,38 +121,6 @@ def crosspost_retry_delay_min(attempt: int) -> int | None:
     if number < 1 or number >= MAX_AUTOMATIC_CROSSPOST_ATTEMPTS:
         return None
     return CROSSPOST_RETRY_DELAYS_MIN[number - 1]
-
-
-def retry_after_seconds_from_headers(
-    headers, *, now: datetime | None = None, max_seconds: int = 86_400
-) -> int | None:
-    """`Retry-After` as whole seconds from either legal encoding, or None.
-
-    RFC 9110 allows delta-seconds and an HTTP-date. Adapters that parsed only
-    `int(raw)` silently shortened a provider's cooldown whenever the gateway
-    answered with a date, so the parsing lives here once and every adapter,
-    publisher included, reads the header through it.
-    """
-    raw = headers.get("Retry-After") or headers.get("retry-after")
-    if raw is None:
-        return None
-
-    value = str(raw).strip()
-    try:
-        seconds = int(value)
-    except (TypeError, ValueError):
-        try:
-            retry_at = parsedate_to_datetime(value)
-        except (TypeError, ValueError, OverflowError):
-            return None
-        if retry_at.tzinfo is None:
-            retry_at = retry_at.replace(tzinfo=UTC)
-        current = now or datetime.now(UTC)
-        if current.tzinfo is None:
-            current = current.replace(tzinfo=UTC)
-        seconds = ceil((retry_at.astimezone(UTC) - current.astimezone(UTC)).total_seconds())
-
-    return min(max(0, seconds), max(0, int(max_seconds)))
 
 
 def crosspost_retry_after_seconds(
@@ -256,7 +223,11 @@ class MaxAdapter:
                 platform=self.platform,
                 status="failed",
                 error="MAX permission preflight is temporarily unavailable. The message was not sent; it can be retried.",
-                retry_after_seconds=60,
+                retry_after_seconds=(
+                    exc.retry_after_seconds
+                    if exc.retry_after_seconds is not None
+                    else 60
+                ),
             )
         except Exception as exc:  # noqa: BLE001 - never send without current write permission
             log.warning("max preflight permission failed: %s", redact_sensitive_text(exc, limit=180))
@@ -313,11 +284,24 @@ class MaxAdapter:
                         "check the destination before authorizing a retry."
                     ),
                 )
+            from tgfarm.s7_publish import _verified_material_url
+
+            published_url = _verified_material_url("max", message.get("url"))
+            if published_url is None:
+                return CrosspostResult(
+                    platform=self.platform,
+                    status="unknown",
+                    remote_id=message_id,
+                    error=(
+                        "MAX returned a message ID without a verified public post URL. "
+                        "The send may have succeeded; reconcile the destination before retrying."
+                    ),
+                )
             return CrosspostResult(
                 platform=self.platform,
                 status="posted",
                 remote_id=message_id,
-                url=str(message.get("url") or "") or None,
+                url=published_url,
             )
         except Exception as exc:  # noqa: BLE001
             status = crosspost_error_status(exc)

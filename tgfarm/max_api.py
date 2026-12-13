@@ -9,6 +9,8 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from tgfarm.core.retry_after import retry_after_seconds_from_headers
+
 API_ROOT = "https://platform-api2.max.ru"
 
 
@@ -18,6 +20,10 @@ class MaxApiError(RuntimeError):
 
 class MaxTemporaryError(MaxApiError):
     """A network, rate-limit or service outage that is safe to retry."""
+
+    def __init__(self, message: str, *, retry_after_seconds: int | None = None) -> None:
+        super().__init__(message)
+        self.retry_after_seconds = retry_after_seconds
 
 
 class MaxPermissionError(MaxApiError):
@@ -170,7 +176,15 @@ async def _json_request(
         raise MaxTemporaryError("Не удалось связаться с MAX API.") from exc
     if response.status_code >= 400:
         if response.status_code in (408, 425, 429) or response.status_code >= 500:
-            raise MaxTemporaryError(f"MAX временно ответил HTTP {response.status_code}.")
+            retry_after_seconds = (
+                retry_after_seconds_from_headers(getattr(response, "headers", {}) or {})
+                if response.status_code in (429, 503)
+                else None
+            )
+            raise MaxTemporaryError(
+                f"MAX временно ответил HTTP {response.status_code}.",
+                retry_after_seconds=retry_after_seconds,
+            )
         if response.status_code in (401, 403):
             raise MaxPermissionError("MAX отклонил доступ. Проверь токен бота и его права.")
         if response.status_code == 404:

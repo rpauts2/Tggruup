@@ -168,21 +168,27 @@ def test_preview_reports_the_evidence_free_rows_and_writes_nothing(monkeypatch):
     monkeypatch.delenv(PUBLICATION_EVIDENCE_APPLY_ENV, raising=False)
     base = _plan()
     ghost = _seed_post(platform="telegram", tg_chat_id=-1)
-    real = _seed_post(platform="telegram", tg_message_id=4242)
+    id_only = _seed_post(platform="telegram", tg_message_id=4241, tg_chat_id=-100123)
+    real = _seed_post(platform="telegram", tg_message_id=4242, tg_chat_id=-100123)
+    _journal(real, "telegram", status="posted", remote_id="4242",
+             url="https://t.me/c/123/4242")
 
     report = publication_evidence_repair()
 
     assert report["apply"] is False
     assert report["moved"] == 0
-    assert _delta(base, report, "telegram") == 1, "only the row without a message id"
+    assert _delta(base, report, "telegram") == 2, "missing id and missing permalink"
     assert _row(ghost).status == "published", "предпросмотр не трогает историю"
+    assert _row(id_only).status == "published"
     assert _row(real).status == "published"
     assert report["placeholder_chat_ids_all"] >= base["placeholder_chat_ids_all"] + 1
 
 
 def test_a_real_publication_is_not_a_candidate():
     base = _plan()
-    _seed_post(platform="telegram", tg_message_id=999, tg_chat_id=-100123)
+    public_id = _seed_post(platform="telegram", tg_message_id=999, tg_chat_id=-100123)
+    _journal(public_id, "telegram", status="posted", remote_id="999",
+             url="https://t.me/c/123/999")
 
     report = publication_evidence_repair()
 
@@ -202,23 +208,34 @@ def test_imported_history_is_never_touched():
     assert report["imported_history_excluded"] == base["imported_history_excluded"] + 1
 
 
-def test_dzen_publication_without_an_id_keeps_its_status():
-    """The half of the decision that says "do not destroy genuine publications".
-
-    Live database: 37 dzen `posted` rows, 8 with an id, 29 without. The journal
-    row is the evidence — the browser publisher only writes `posted` once Dzen
-    accepted the article — so a missing *identifier* is a lost attribution key,
-    not an un-published post.
-    """
+def test_dzen_posted_without_a_material_url_is_a_reconciliation_candidate():
+    """A posted journal status without an article URL cannot prove publication."""
     base = _plan()
     posted_no_id = _seed_post(platform="dzen")
     _journal(posted_no_id, "dzen", status="posted", remote_id=None, url=None)
 
     report = publication_evidence_repair()
 
-    assert _delta(base, report, "dzen") == 0
-    assert report["posted_without_id"] == base["posted_without_id"] + 1
-    assert _row(posted_no_id).status == "published"
+    assert _delta(base, report, "dzen") == 1
+    # `posted_without_id` is a coverage attribution count, and the new proof rule
+    # excludes a URL-less row from that bucket even though it is a repair candidate.
+    assert report["posted_without_id"] == base["posted_without_id"]
+    assert _row(posted_no_id).status == "published", "preview must not write"
+
+
+def test_apply_parks_dzen_posted_without_a_material_url_as_unknown(tmp_path, monkeypatch):
+    _consented(tmp_path, monkeypatch)
+    posted_no_url = _seed_post(platform="dzen")
+    _journal(posted_no_url, "dzen", status="posted", remote_id=None, url=None)
+    plan = _plan()
+
+    report = publication_evidence_repair(apply=True, limit=max(1, plan["scanned"]))
+
+    row = _row(posted_no_url)
+    assert report["moved"] >= 1, report
+    assert row.status == "publish_unknown", row
+    assert row.published_at is None, row
+    assert "no remote evidence" in (row.publish_error or ""), row
 
 
 def test_dry_run_journal_is_not_evidence():

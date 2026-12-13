@@ -231,7 +231,14 @@ def test_a_successful_send_stores_the_id_the_platform_returned(monkeypatch, cfg)
     post_id, _public = _seed_post(STATUS_SCHEDULED)
     calls: list = []
     _world(monkeypatch, cfg)
-    _sender(monkeypatch, returns=MEASURABLE_ID, calls=calls)
+    _sender(
+        monkeypatch,
+        returns=SimpleNamespace(
+            message_id=MEASURABLE_ID,
+            chat=SimpleNamespace(id=REAL_TG_CHAT, type="supergroup", username=None),
+        ),
+        calls=calls,
+    )
 
     result = _publish(post_id)
 
@@ -257,7 +264,14 @@ def test_the_collectors_own_predicate_selects_the_published_row(monkeypatch, cfg
     post_id, _public = _seed_post(STATUS_SCHEDULED)
     calls: list = []
     _world(monkeypatch, cfg)
-    _sender(monkeypatch, returns=MEASURABLE_ID, calls=calls)
+    _sender(
+        monkeypatch,
+        returns=SimpleNamespace(
+            message_id=MEASURABLE_ID,
+            chat=SimpleNamespace(id=REAL_TG_CHAT, type="supergroup", username=None),
+        ),
+        calls=calls,
+    )
     assert _publish(post_id)["ok"] is True
 
     asked: list = []
@@ -376,8 +390,9 @@ def test_a_second_publication_does_not_blank_an_id_the_row_already_carried(
 ):
     """The clobber this package has to survive: `row.tg_message_id = message_id`.
 
-    Dzen and VK return `{"message_id": None, "remote_id": ...}` — their identifier
-    never lives on the post — so an unconditional assignment wrote NULL over a real
+    Dzen and VK return no Telegram message id; their platform URL remains the
+    publication witness while their remote identifier never lives on this column.
+    An unconditional assignment wrote NULL over a real
     Telegram id and turned a measurable publication back into an unknowable one on
     the second send. The write is now conditional, and the row keeps what the
     platform once gave it.
@@ -400,7 +415,12 @@ def test_a_second_publication_does_not_blank_an_id_the_row_already_carried(
     assert before["tg_message_id"] == MEASURABLE_ID, before
 
     async def _vk_publish(_post_id, _text):
-        return {"ok": True, "message_id": None, "remote_id": "vk-77"}
+        return {
+            "ok": True,
+            "message_id": None,
+            "remote_id": "77",
+            "url": "https://vk.com/wall-123_77",
+        }
 
     monkeypatch.setattr(s7_publish, "_publish_vk", _vk_publish)
     _world(monkeypatch, cfg)
@@ -445,7 +465,14 @@ def test_a_dry_run_stores_nothing_and_sends_nothing(monkeypatch, cfg):
     post_id, _public = _seed_post(STATUS_SCHEDULED)
     calls: list = []
     _world(monkeypatch, cfg, live=False)
-    _sender(monkeypatch, returns=MEASURABLE_ID, calls=calls)
+    _sender(
+        monkeypatch,
+        returns=SimpleNamespace(
+            message_id=MEASURABLE_ID,
+            chat=SimpleNamespace(id=REAL_TG_CHAT, type="supergroup", username=None),
+        ),
+        calls=calls,
+    )
 
     result = _publish(post_id)
 
@@ -490,9 +517,23 @@ class _FakeBot:
         self._message = message
         self.session = _FakeSession()
         self.calls: list[tuple] = []
+        self.media_calls: list[tuple] = []
 
     async def send_message(self, *, chat_id=None, text=None):
         self.calls.append((chat_id, text))
+        if self.media_calls:
+            return SimpleNamespace(
+                message_id=MEASURABLE_ID + 100,
+                chat=SimpleNamespace(id=chat_id, type="supergroup", username=None),
+            )
+        return self._message
+
+    async def send_photo(self, *, chat_id=None, photo=None, caption=None):
+        self.media_calls.append(("photo", chat_id, caption))
+        return self._message
+
+    async def send_video(self, *, chat_id=None, video=None, caption=None, supports_streaming=None):
+        self.media_calls.append(("video", chat_id, caption))
         return self._message
 
 
@@ -534,17 +575,81 @@ def test_the_publisher_hands_back_the_id_off_the_platform_message(monkeypatch):
 
     # 1. The documented answer: a `Message` with a real id.
     bot = _publisher_world(monkeypatch, _message(MEASURABLE_ID))
-    assert asyncio.run(s7_publish.PUBLISHER.send(REAL_TG_CHAT, "Текст.", None)) == MEASURABLE_ID
+    receipt = asyncio.run(s7_publish.PUBLISHER.send(REAL_TG_CHAT, "Текст.", None))
+    assert receipt.message_id == MEASURABLE_ID
+    assert receipt.chat_id == REAL_TG_CHAT
+    assert receipt.url == f"https://t.me/c/2003004005/{MEASURABLE_ID}"
     assert bot.calls == [(REAL_TG_CHAT, "Текст.")], bot.calls
     assert bot.session.closed is True, "the session is closed on every exit path"
 
     # 2. An id the platform left as a placeholder is no id.
     bot = _publisher_world(monkeypatch, _message(0))
-    assert asyncio.run(s7_publish.PUBLISHER.send(REAL_TG_CHAT, "Текст.", None)) is None
+    receipt = asyncio.run(s7_publish.PUBLISHER.send(REAL_TG_CHAT, "Текст.", None))
+    assert receipt.message_id is None
 
     # 3. A reply with no message object at all returns `None` rather than raising.
     bot = _publisher_world(monkeypatch, None)
-    assert asyncio.run(s7_publish.PUBLISHER.send(REAL_TG_CHAT, "Текст.", None)) is None
+    receipt = asyncio.run(s7_publish.PUBLISHER.send(REAL_TG_CHAT, "Текст.", None))
+    assert receipt.message_id is None and receipt.url is None
+
+
+@pytest.mark.parametrize(("suffix", "media_kind"), [(".png", "photo"), (".mp4", "video")])
+def test_media_receipt_keeps_primary_message_id_when_followup_text_is_sent(
+    monkeypatch, tmp_path, suffix, media_kind
+):
+    from aiogram.types import Chat, Message
+
+    from tgfarm import s7_publish
+
+    primary = Message.model_construct(
+        message_id=MEASURABLE_ID,
+        date=datetime.now(UTC),
+        chat=Chat.model_construct(id=REAL_TG_CHAT, type="channel"),
+    )
+    bot = _publisher_world(monkeypatch, primary)
+    media = tmp_path / f"primary{suffix}"
+    media.write_bytes(b"media")
+    receipt = asyncio.run(
+        s7_publish.PUBLISHER.send(REAL_TG_CHAT, "x" * 1100, str(media))
+    )
+
+    assert receipt.message_id == MEASURABLE_ID
+    assert receipt.url == f"https://t.me/c/2003004005/{MEASURABLE_ID}"
+    assert bot.media_calls[0][0] == media_kind
+    assert len(bot.calls) == 1, "the follow-up text was sent as a second Bot API message"
+    assert bot.session.closed is True
+
+
+@pytest.mark.parametrize("suffix", [None, ".png", ".mp4"])
+def test_cancellation_during_session_cleanup_preserves_the_accepted_message(
+    monkeypatch, tmp_path, suffix
+):
+    from aiogram.types import Chat, Message
+
+    from tgfarm import s7_publish
+
+    primary = Message.model_construct(
+        message_id=MEASURABLE_ID,
+        date=datetime.now(UTC),
+        chat=Chat.model_construct(id=REAL_TG_CHAT, type="channel"),
+    )
+    bot = _publisher_world(monkeypatch, primary)
+
+    async def _cancel_close():
+        raise asyncio.CancelledError
+
+    bot.session.close = _cancel_close
+    media = None
+    if suffix is not None:
+        media_path = tmp_path / f"primary{suffix}"
+        media_path.write_bytes(b"media")
+        media = str(media_path)
+
+    with pytest.raises(s7_publish.TelegramPartialSendError) as caught:
+        asyncio.run(s7_publish.PUBLISHER.send(REAL_TG_CHAT, "short", media))
+
+    assert caught.value.telegram_receipt.message_id == MEASURABLE_ID
+    assert caught.value.telegram_receipt.url == f"https://t.me/c/2003004005/{MEASURABLE_ID}"
 
 
 def test_a_placeholder_id_reaching_the_outcome_write_is_stated_not_stored(monkeypatch, cfg):
@@ -567,6 +672,103 @@ def test_a_placeholder_id_reaching_the_outcome_write_is_stated_not_stored(monkey
     assert after["status"] == STATUS_PUBLISH_UNKNOWN, after
     assert after["tg_message_id"] is None, after
     assert after["tg_chat_id"] is None, "the invented chat must not come back either"
+
+
+def test_a_message_without_a_permalink_is_parked_with_its_id_and_not_retried(monkeypatch, cfg):
+    post_id, _public = _seed_post(STATUS_SCHEDULED)
+    calls: list = []
+    _world(monkeypatch, cfg)
+    _sender(
+        monkeypatch,
+        returns=SimpleNamespace(
+            message_id=MEASURABLE_ID,
+            chat=SimpleNamespace(id=REAL_TG_CHAT, type="group", username=None),
+        ),
+        calls=calls,
+    )
+
+    result = _publish(post_id)
+
+    assert result["ok"] is False, result
+    assert result["outcome_unknown"] is True, result
+    after = _read(post_id)
+    assert after["status"] == STATUS_PUBLISH_UNKNOWN, after
+    assert after["tg_message_id"] == MEASURABLE_ID, after
+    assert after["tg_chat_id"] == REAL_TG_CHAT, after
+    retry = _publish(post_id)
+    assert retry["skipped"] is True, retry
+    assert calls == [
+        {"chat_id": REAL_TG_CHAT, "text": "Текст для проверки.", "media": None}
+    ], calls
+
+
+def test_a_confirmed_primary_message_is_kept_when_followup_delivery_fails(monkeypatch, cfg):
+    from tgfarm import s7_publish
+
+    post_id, _public = _seed_post(STATUS_SCHEDULED)
+    calls: list = []
+    _world(monkeypatch, cfg)
+    receipt = s7_publish._telegram_publish_receipt(
+        SimpleNamespace(
+            message_id=MEASURABLE_ID,
+            chat=SimpleNamespace(id=REAL_TG_CHAT, type="channel", username=None),
+        ),
+        REAL_TG_CHAT,
+    )
+
+    async def _partial(_chat_id, _text, _media=None):
+        calls.append("send")
+        raise s7_publish.TelegramPartialSendError(receipt)
+
+    monkeypatch.setattr(s7_publish, "PUBLISHER", SimpleNamespace(send=_partial))
+    result = _publish(post_id)
+
+    assert result["ok"] is False and result["outcome_unknown"] is True, result
+    after = _read(post_id)
+    assert after["status"] == STATUS_PUBLISH_UNKNOWN, after
+    assert after["tg_message_id"] == MEASURABLE_ID, after
+    assert after["tg_chat_id"] == REAL_TG_CHAT, after
+    assert _publish(post_id)["skipped"] is True
+    assert calls == ["send"], calls
+
+
+@pytest.mark.parametrize("failure", ["rejected", "deadline"])
+def test_primary_media_id_survives_followup_rejection_or_deadline(
+    monkeypatch, cfg, tmp_path, failure
+):
+    from tgfarm import s7_publish
+
+    post_id, _public = _seed_post(STATUS_SCHEDULED)
+    _world(monkeypatch, cfg)
+    primary = SimpleNamespace(
+        message_id=MEASURABLE_ID,
+        chat=SimpleNamespace(id=REAL_TG_CHAT, type="channel", username=None),
+    )
+    bot = _publisher_world(monkeypatch, primary)
+    pending = asyncio.Event()
+
+    async def _failing_followup(**_kwargs):
+        if failure == "deadline":
+            await pending.wait()
+        raise RuntimeError("client error 429: follow-up rejected")
+
+    bot.send_message = _failing_followup
+    media = tmp_path / "primary.png"
+    media.write_bytes(b"primary")
+    monkeypatch.setattr(s7_publish, "publish_timeout_seconds", lambda *_args: 0.01)
+
+    result = asyncio.run(
+        s7_publish._publish_one(post_id, REAL_TG_CHAT, "x" * 1100, str(media), "telegram")
+    )
+
+    assert result["ok"] is False and result["outcome_unknown"] is True, result
+    after = _read(post_id)
+    assert after["status"] == STATUS_PUBLISH_UNKNOWN, after
+    assert after["tg_message_id"] == MEASURABLE_ID, after
+    assert after["tg_chat_id"] == REAL_TG_CHAT, after
+    assert len(bot.media_calls) == 1 and bot.session.closed is True
+    assert _publish(post_id)["skipped"] is True
+    assert len(bot.media_calls) == 1, "the accepted primary media must never be resent"
 
 
 # ------------------------------------------------------------------- the normalizer

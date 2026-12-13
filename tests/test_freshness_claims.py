@@ -209,6 +209,48 @@ def test_a_dated_row_is_the_only_way_a_collector_becomes_ok(claims_db):
     assert row["age_hours"] == pytest.approx(2.0)
 
 
+def test_dzen_freshness_counts_only_url_verified_material(claims_db):
+    """A posted journal label cannot turn into a Dzen publication count."""
+    suffix = uuid4().hex[:8]
+    channel_id = f"dzen-{suffix}"
+    good_id, missing_id, malformed_id, channel_only_id = (
+        f"dzen-proof-{suffix}-{name}"
+        for name in ("good", "missing", "malformed", "channel-only")
+    )
+    with claims_db() as session:
+        session.add(Channel(id=channel_id, title="Дзен evidence", platform="dzen"))
+        session.flush()
+        for public_id in (good_id, channel_only_id):
+            session.add(
+                Post(
+                    public_id=public_id, channel_id=channel_id, status="published",
+                    published_at=NOW, hook=public_id, body="Текст",
+                )
+            )
+        session.add_all(
+            [
+                CrosspostLog(
+                    post_public_id=good_id, platform="dzen", status="posted",
+                    url="https://dzen.ru/a/auVerifiedArticle123",
+                ),
+                CrosspostLog(
+                    post_public_id=missing_id, platform="dzen", status="posted",
+                    url=None,
+                ),
+                CrosspostLog(
+                    post_public_id=malformed_id, platform="dzen", status="posted",
+                    url="https://dzen.ru/profile/editor/create",
+                ),
+            ]
+        )
+        session.commit()
+
+    _index, _snapshots, _vk, dzen_publications, error = freshness._load_facts()
+
+    assert error is None
+    assert dzen_publications == 1
+
+
 def test_age_is_measured_against_the_injected_now(claims_db):
     """`now` is an argument, not a guess: the same row ages differently by clock."""
     _seed_snapshot(claims_db, "dzen", collected_at=LIVE_NEWEST_DZEN)

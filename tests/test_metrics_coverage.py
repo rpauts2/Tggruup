@@ -116,7 +116,13 @@ def _seed_platform(
                         platform=platform,
                         status="posted",
                         remote_id=remote,
-                        url=f"https://example.com/{remote}" if remote else None,
+                        url=(
+                            f"https://dzen.ru/a/auCoverage{index:06d}"
+                            if platform == "dzen"
+                            else f"https://vk.com/wall-123_{index + 1}"
+                            if platform == "vk"
+                            else f"https://example.com/{remote}"
+                        ) if remote else None,
                         created_at=datetime.now(UTC),
                     )
                 )
@@ -220,6 +226,30 @@ def test_headline_only_publications_are_named_as_an_attribution_limit():
     row = _row(measurement_coverage(), "dzen")
     assert row["crosspost_posted"] == 5
     assert row["crosspost_with_remote"] == 1
+
+
+@pytest.mark.parametrize("platform,invalid_url", (
+    ("dzen", "https://dzen.ru/profile/editor/create"),
+    ("vk", "https://vk.com/feed"),
+))
+def test_published_evidence_requires_a_valid_material_url_for_vk_and_dzen(
+    platform: str, invalid_url: str,
+):
+    public_ids = _seed_platform(platform, published=1, measured=1, with_remote=1)
+    with session_scope() as session:
+        row = session.execute(
+            select(CrosspostLog).where(CrosspostLog.post_public_id == public_ids[0])
+        ).scalar_one()
+        row.url = invalid_url
+
+    result = _row(measurement_coverage(), platform)
+    assert result["published_evidenced"] == 0
+    assert result["published_unevidenced"] == 1
+    assert result["measured_evidenced"] == 0
+    assert result["crosspost_posted"] == 1
+    # Remote IDs still make a post attributable to a metrics collector even
+    # though they do not prove a material permalink for the published claim.
+    assert result["crosspost_with_remote"] == 1
 
 
 def test_coverage_table_is_printable_and_carries_the_reason():

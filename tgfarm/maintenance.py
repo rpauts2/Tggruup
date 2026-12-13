@@ -365,9 +365,8 @@ def _row_has_publication_evidence(
 
     The one per-platform question — *which* fact is this platform's own proof — is
     answered with `s8_analytics.formats.EVIDENCE_RULES`, the same table the formats
-    report and the coverage audit read: a Telegram message id is not evidence that
-    a Dzen article exists, so the column is only offered to the owner on the
-    platform whose rule names it.
+    report and coverage audit read: Telegram requires its message ID and matching
+    permalink, while VK/Dzen require a validated public material URL.
 
     Which platforms are asked at all is decided one level up, by iterating that
     table — hence `rule` here is required rather than looked up. A destination the
@@ -395,7 +394,7 @@ def _row_has_publication_evidence(
 
 
 def _posted_without_reference(session, platform: str, not_imported) -> int:
-    """Published rows on a journal-ruled platform whose journal entry points at nothing.
+    """Published rows with valid material evidence but no collector attribution.
 
     Reporting, not deciding: these rows keep their status, and the number is the
     operator's evidence that a lost identifier is an attribution problem rather
@@ -403,9 +402,9 @@ def _posted_without_reference(session, platform: str, not_imported) -> int:
     builders — the proof condition and the attribution condition — so this file
     spells neither the journal status nor the emptiness of an identifier.
 
-    Counted per *post*, the way the coverage audit counts it: one published row
-    with two `posted` entries, one of them carrying an id, is an attributed
-    publication, not a row in both buckets.
+    Counted per *post*, the way the coverage audit counts it. For VK/Dzen, a valid
+    evidence URL is itself attribution, so this legacy diagnostic is normally zero;
+    the chunked query still keeps that shared predicate exact for old rows.
     """
     from sqlalchemy import func, not_, select
 
@@ -413,21 +412,36 @@ def _posted_without_reference(session, platform: str, not_imported) -> int:
     from tgfarm.db.models import Post as PostRow
     from tgfarm.s8_analytics.coverage import _attributed_condition, _proof_condition
 
-    return int(
-        session.execute(
-            select(func.count(PostRow.id))
-            .select_from(PostRow)
-            .join(ChannelRow, ChannelRow.id == PostRow.channel_id)
-            .where(
-                PostRow.status == "published",
-                not_imported,
-                func.lower(ChannelRow.platform) == platform,
-                _proof_condition(platform),
-                not_(_attributed_condition(platform)),
-            )
-        ).scalar_one()
-        or 0
-    )
+    public_ids = session.execute(
+        select(PostRow.public_id)
+        .select_from(PostRow)
+        .join(ChannelRow, ChannelRow.id == PostRow.channel_id)
+        .where(
+            PostRow.status == "published",
+            not_imported,
+            func.lower(ChannelRow.platform) == platform,
+        )
+    ).scalars().all()
+    total = 0
+    for start in range(0, len(public_ids), 500):
+        chunk = public_ids[start : start + 500]
+        total += int(
+            session.execute(
+                select(func.count(PostRow.id))
+                .select_from(PostRow)
+                .join(ChannelRow, ChannelRow.id == PostRow.channel_id)
+                .where(
+                    PostRow.status == "published",
+                    not_imported,
+                    func.lower(ChannelRow.platform) == platform,
+                    PostRow.public_id.in_(chunk),
+                    _proof_condition(platform, session=session, public_ids=chunk),
+                    not_(_attributed_condition(platform)),
+                )
+            ).scalar_one()
+            or 0
+        )
+    return total
 
 
 def publication_evidence_repair(*, apply: bool = False, limit: int = 200) -> dict:

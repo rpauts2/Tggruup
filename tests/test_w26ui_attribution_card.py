@@ -182,6 +182,7 @@ def _seed(platform: str, *, telegram: bool = False, with_id: bool = False, stats
                 session.add(PostStat(post_id=post.id, views=40, reactions=3))
             if telegram:
                 continue
+            dzen_ref = f"au{suffix}{index}"
             session.add(
                 CrosspostLog(
                     post_public_id=post.public_id,
@@ -189,8 +190,15 @@ def _seed(platform: str, *, telegram: bool = False, with_id: bool = False, stats
                     status="posted",
                     # Only the first publication of the bucket is nameable: the
                     # rest is exactly the `unknowable` share the card reports.
-                    remote_id=f"remote-{index}" if (with_id and index == 0) else None,
-                    url=f"https://example.com/{index}",
+                    remote_id=(
+                        dzen_ref if platform == "dzen" and with_id and index == 0
+                        else f"remote-{index}" if (with_id and index == 0) else None
+                    ),
+                    url=(
+                        f"https://dzen.ru/a/{dzen_ref}"
+                        if platform == "dzen"
+                        else f"https://example.com/{index}"
+                    ),
                     created_at=datetime.now(UTC),
                 )
             )

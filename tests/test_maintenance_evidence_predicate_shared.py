@@ -4,16 +4,12 @@ The defect (block P74): the maintenance sweep that moves a `published` row with 
 proof behind it to `publish_unknown` restated the evidence question instead of asking
 the owner of it. Three copies existed:
 
-1. `tgfarm/s7_publish.has_publication_evidence` — the predicate the publisher applies
-   *before* it writes `published`. Three facts OR'd: a telegram message id; a remote
-   id that is not the dry-run placeholder the off-mode adapters invent; an accepted
-   `crosspost_logs` row for the pair. One carve-out, added 2026-11-06: on telegram the
-   first fact is the *only* fact — the owner returns `False` for a row without a
-   message id before it reads the other two;
-2. `tgfarm/s8_analytics/formats.EVIDENCE_RULES` — per platform, *which* of those facts
-   is that platform's own proof;
-3. `tgfarm/maintenance.publication_evidence_repair` — a paraphrase: for telegram only
-   fact 1, for dzen/vk only fact 3.
+1. `tgfarm/s7_publish.has_publication_evidence` - the predicate the publisher applies
+   *before* it writes `published`. Telegram requires a message ID and a verified
+   permalink derived from the Bot API response; Dzen and VK require a verified public
+   material URL from the publisher or journal;
+2. `tgfarm/s8_analytics/formats.EVIDENCE_RULES` - names the platform-specific proof;
+3. the old maintenance paraphrase - Telegram message ID alone, Dzen/VK `posted` status.
 
 A copy one fact narrower than the write it cleans up after rewrites real work into
 `publish_unknown`, which is the destruction this sweep's own docstring was written to
@@ -50,14 +46,11 @@ publication, so the identifier read excludes the entries the journal's *own* voc
 classifies as never-sent (`crosspost_journal.JournalStatusClass.REOPEN`) instead of
 spelling a status.
 
-The matrix is 168 cells — 4 platforms x 42 — and the two predicates disagree on 16 of
-them: 0 telegram, 8 dzen, 8 vk. None of the 16 is the copy ignoring an accepted journal
-entry; all 16 are the copy ignoring a recorded identifier (8 dzen, 8 vk: the owner's
-second fact, which neither branch of the paraphrase ever weighed). These counts are
-measured on the seeded matrix, not estimated. The telegram half of the previous count
-— 9 cells, 5 an ignored accepted entry and 4 an ignored identifier, 25 divergences in
-total — vanished when the owner was narrowed to the message id alone; the dated note
-below says what that narrowing does to the historical measurement.
+The matrix includes a URL witness axis for Telegram, Dzen, and VK. Telegram's old
+paraphrase accepts any stored message ID; the owner now also requires a matching,
+validated permalink. Dzen and VK require a URL that names a public material, regardless
+of whether the journal also carries an opaque remote ID. The fixture measures the
+divergences cell by cell.
 
 Read-only live measurement (2026-11-05, `mode=ro`; 477 `published` rows over telegram
 15 / dzen 57 / vk 405; no `history_import` publications at all): the baseline paraphrase
@@ -71,7 +64,7 @@ a dzen or vk post, so no journal-ruled published row had yet reached the
 `posted_without_id` 27, and 0.16 s to classify all 477 rows with the delegated
 predicate. This paragraph is a past observation; it is not re-measured here.
 
-Dated note (2026-11-06, the owner was narrowed): the telegram half of that measurement
+Dated note (2026-11-06, the Telegram rule at that time was narrowed): the Telegram half of that measurement
 now means something different, and the difference is stated rather than quietly
 re-dating the numbers. On 2026-11-05 the two copies agreed on those 15 telegram rows
 *because* the live journal held no telegram entry at all, so the owner's second and
@@ -83,7 +76,12 @@ would have changed the 2026-11-05 answer and cannot change it now. The dzen/vk h
 untouched by the narrowing. What the narrowing does change is the claim the sweep may
 make about a telegram row — an accepted journal entry carrying a real identifier is no
 longer allowed to spare one — and that is pinned positively by
-:func:`test_a_telegram_journal_entry_cannot_vouch_for_a_missing_message_id`.
+:func:`test_a_telegram_journal_entry_needs_message_id_and_permalink`.
+
+P47-B follow-up (2026-12-12): publication evidence now requires both a positive
+Telegram Bot API message ID and a matching `t.me` permalink saved to the journal. The
+maintenance sweep delegates to that owner, so old rows with only an ID are candidates
+for reconciliation; this matrix pins that boundary alongside the Dzen/VK URL rules.
 """
 
 from __future__ import annotations
@@ -152,20 +150,32 @@ def _cells() -> list[dict]:
     """
     plan: list[dict] = []
     for platform in (*EVIDENCE_RULES, UNRULED_PLATFORM):
+        if platform in {"dzen", "vk"}:
+            url_kinds = ("missing", "material")
+        elif platform == "telegram":
+            url_kinds = ("missing", "permalink")
+        else:
+            url_kinds = ("missing",)
         for message_id in (None, 4242):
             for status in JOURNAL_STATUSES:
                 for kind in REMOTE_KINDS:
                     if status is None and kind != "null":
                         continue
-                    plan.append(
-                        {
-                            "platform": platform,
-                            "message_id": message_id,
-                            "status": status,
-                            "kind": kind,
-                            "name": f"{platform}|msg={message_id}|journal={status}|id={kind}",
-                        }
-                    )
+                    outcomes = url_kinds if status == "posted" else ("missing",)
+                    for url_kind in outcomes:
+                        plan.append(
+                            {
+                                "platform": platform,
+                                "message_id": message_id,
+                                "status": status,
+                                "kind": kind,
+                                "url_kind": url_kind,
+                                "name": (
+                                    f"{platform}|msg={message_id}|journal={status}|"
+                                    f"id={kind}|url={url_kind}"
+                                ),
+                            }
+                        )
     return plan
 
 
@@ -238,13 +248,22 @@ def _seed() -> dict[str, dict]:
         for cell, post in made:
             post_id = int(post.id)
             if cell["status"] is not None:
+                url = None
+                if cell["url_kind"] == "material":
+                    url = (
+                        f"https://dzen.ru/a/au{post_id:08d}"
+                        if cell["platform"] == "dzen"
+                        else f"https://vk.com/wall-123_{post_id}"
+                    )
+                elif cell["url_kind"] == "permalink":
+                    url = f"https://t.me/c/1234567890/{cell['message_id'] or 4242}"
                 session.add(
                     CrosspostLog(
                         post_public_id=str(post.public_id),
                         platform=cell["platform"],
                         status=cell["status"],
                         remote_id=_remote_id(cell, post_id),
-                        url=None,
+                        url=url,
                     )
                 )
             seeded[cell["name"]] = {**cell, "post_id": post_id, "public_id": str(post.public_id)}
@@ -331,45 +350,32 @@ def _expected_divergences() -> set[str]:
     * **an unruled platform**: the sweep does not ask about it at all, from either
       copy, so it has no divergence to declare —
       :func:`test_the_unruled_platform_is_never_swept_by_either_copy` holds that;
-    * **telegram** (`RULE_MESSAGE_ID`) — no divergence is possible any more, and
-      that is derived from the rule rather than from a list of names. The owner
-      holds this platform to the message id *alone*: `has_publication_evidence`
-      returns `False` for a telegram row without one before it ever reads
-      `remote_id` or the journal, because `s9_growth.adapters.ADAPTERS` has no
-      `telegram` key and `tg_sync.collect_post_stats` pairs `(chat id,
-      tg_message_id)`, so such a row stays unmeasurable whatever a journal entry
-      asserts. The paraphrase weighed that same single fact, so the two agree on
-      every telegram cell. Until the owner was narrowed on 2026-11-06 an accepted
-      entry or a recorded identifier did vouch here and 9 cells diverged;
-      :func:`test_a_telegram_journal_entry_cannot_vouch_for_a_missing_message_id`
-      pins the new rule positively, so re-widening the owner fails there and in
-      the matrix equality alike;
-    * **dzen / vk** (`RULE_JOURNAL`) — the paraphrase weighed the accepted entry and
-      nothing else. An entry the journal does not disclaim but that never reached
-      `posted` — a `scheduled` or `failed` row that still carries the identifier the
-      adapter parsed — is evidence to the owner only, whatever the message id holds.
-      `posted` itself the two agree on, and a Telegram message id is not proof of a
-      Dzen article, which is the `EVIDENCE_RULES` half of the delegation.
+    * **telegram** (`RULE_MESSAGE_ID`) - a Bot API message id remains necessary for
+      metrics, and a durable posted URL derived from the response's Chat is needed
+      to prove the public post. The old paraphrase accepts an ID by itself, so the
+      Telegram rows with no durable permalink are divergences too;
+    * **dzen / vk** (`RULE_JOURNAL`) - the paraphrase trusts `posted` status alone.
+      The owner requires a URL that names a public article/wall material. A `posted`
+      row without that URL is the divergence; a `posted` row with a valid URL is
+      preserved even when `remote_id` is empty.
     """
     expected: set[str] = set()
     for cell in CELLS:
         rule = EVIDENCE_RULES.get(cell["platform"])
-        if rule is None or cell["status"] in (None, "dry_run"):
+        if rule is None:
             continue
-        accepted_entry = cell["status"] == "posted"
-        # This platform's own placeholder is the adapter saying it invented the value;
-        # another platform's placeholder shape is not a placeholder here.
-        recorded_identifier = cell["kind"] in ("real", "other_placeholder")
         if rule == RULE_MESSAGE_ID:
-            # The owner's fact set on this platform is exactly the paraphrase's:
-            # the message id, and nothing else. Neither `accepted_entry` nor
-            # `recorded_identifier` can vouch for it, so no cell here diverges.
-            # Stated as a property of the rule, not as nine deleted names: if the
-            # owner is ever loosened to consult the journal again, the matrix grows
-            # telegram divergences this set does not contain and the equality
-            # assertion in the deliverable below fails loudly.
+            # The old paraphrase accepts any ID; the owner also requires a URL
+            # persisted from a confirmed Bot API Chat.
+            if cell["message_id"] is not None and not (
+                cell["status"] == "posted"
+                and cell["url_kind"] == "permalink"
+            ):
+                expected.add(cell["name"])
             continue
-        if not accepted_entry and recorded_identifier:
+        if cell["status"] in (None, "dry_run"):
+            continue
+        if cell["status"] == "posted" and cell["url_kind"] == "missing":
             expected.add(cell["name"])
     return expected
 
@@ -378,7 +384,9 @@ def _expected_divergences() -> set[str]:
 def test_the_matrix_covers_every_ruled_platform_and_one_that_is_not():
     platforms = {cell["platform"] for cell in CELLS}
     assert platforms == set(EVIDENCE_RULES) | {UNRULED_PLATFORM}
-    assert len(CELLS) == len(platforms) * 2 * (1 + (len(JOURNAL_STATUSES) - 1) * len(REMOTE_KINDS))
+    base_cells = len(platforms) * 2 * (1 + (len(JOURNAL_STATUSES) - 1) * len(REMOTE_KINDS))
+    posted_url_cells = len({"telegram", "dzen", "vk"}) * 2 * len(REMOTE_KINDS)
+    assert len(CELLS) == base_cells + posted_url_cells
     assert RULE_JOURNAL != RULE_MESSAGE_ID
     assert EVIDENCE_RULES["telegram"] == RULE_MESSAGE_ID
     assert {EVIDENCE_RULES[p] for p in ("dzen", "vk")} == {RULE_JOURNAL}
@@ -411,20 +419,24 @@ def test_the_two_predicates_differ_exactly_where_the_paraphrase_dropped_a_fact()
     expected = sorted(_expected_divergences())
     assert divergent == expected, set(divergent) ^ set(expected)
     assert divergent, "the paraphrase and the owner agreed everywhere; the fix proved nothing"
-    # Every cell the paraphrase picked and the owner released is a row the sweep used
-    # to rewrite into `publish_unknown` while the publisher's own predicate vouched
-    # for it. That is the operator-visible cost of the copy, and the owner is right.
-    assert all(verdicts[name][2] for name in divergent), divergent
+    # Every divergence is the inverse failure: the old paraphrase kept a `posted`
+    # row with no public URL, while the owner tells the sweep to repair it.
+    assert all(
+        verdicts[name][0] is False
+        and verdicts[name][1] is True
+        and verdicts[name][2] is False
+        for name in divergent
+    ), divergent
 
 
 def _seed_telegram_row_with_accepted_entry(message_id: int | None) -> dict:
-    """One `published` telegram row whose journal entry is as strong as it gets.
+    """One Telegram row whose posted URL is present only when its ID is.
 
     Seeded outside the matrix so the rule below is asserted on a single row an
     operator could actually hold, and registered with :func:`_drop_own_rows` so it
     leaves no residue in the shared session database. The entry is `posted` and its
-    identifier is the fixture's `real` kind — a value the owner's second fact accepts
-    on any platform it is allowed to weigh.
+    identifier is the fixture's `real` kind and the matching private permalink is
+    present for the positive case.
     """
     suffix = _slug()
     channel_id = f"ev_tgrule_{suffix}"
@@ -453,7 +465,7 @@ def _seed_telegram_row_with_accepted_entry(message_id: int | None) -> dict:
                 platform="telegram",
                 status="posted",
                 remote_id=remote_id,
-                url=None,
+                url=f"https://t.me/c/1234567890/{message_id}" if message_id else None,
             )
         )
     return {
@@ -464,22 +476,11 @@ def _seed_telegram_row_with_accepted_entry(message_id: int | None) -> dict:
     }
 
 
-def test_a_telegram_journal_entry_cannot_vouch_for_a_missing_message_id():
-    """The narrowed telegram rule, pinned positively rather than merely tolerated.
+def test_a_telegram_journal_entry_needs_message_id_and_permalink():
+    """The Telegram permalink contract is pinned positively.
 
-    The divergence set lost its 9 telegram cells because the owner stopped
-    consulting the journal for telegram at all. An empty expectation would go just
-    as green if the owner were *deleted*, so this asserts the rule itself: a
-    `published` telegram row with no `tg_message_id` has no publication evidence even
-    when the journal holds an accepted `posted` entry carrying a real remote id, and
-    the same row *with* a message id does. Asked through the production owner and
-    through the sweep's delegate, so loosening either fails here loudly.
-
-    Why the owner is right: `s9_growth.adapters.ADAPTERS` has no `telegram` key (the
-    bot path is the only Telegram publisher), so a telegram `posted` row can only be
-    legacy or hand-written; and `tg_sync.collect_post_stats` pairs `(chat id,
-    tg_message_id)`, so a publication with no id stays unmeasurable whatever the
-    journal asserts.
+    A journal status or a message ID alone is insufficient. The Telegram Bot API
+    message ID and a matching validated permalink are both required.
     """
     rule = EVIDENCE_RULES["telegram"]
     assert rule == RULE_MESSAGE_ID
@@ -522,7 +523,8 @@ def test_a_telegram_journal_entry_cannot_vouch_for_a_missing_message_id():
         assert delegated == owner, (message_id, delegated, owner)
         # The two copies agree on this cell now, and that agreement is what removed
         # the telegram divergences — asserted here rather than assumed.
-        cell = {"platform": "telegram", "message_id": message_id, "status": "posted"}
+        cell = {"platform": "telegram", "message_id": message_id, "status": "posted",
+                "url_kind": "permalink" if message_id else "missing"}
         assert _paraphrase_candidate(cell) is (not delegated), message_id
 
 
@@ -551,6 +553,9 @@ def test_dry_run_entries_are_never_mistaken_for_proof():
                 # The identifier read is platform-generic, so the exclusion is
                 # proved for `max` too; the sweep's verdict is not defined there.
                 assert delegated is None, name
+                continue
+            if cell["platform"] == "telegram" and cell["message_id"] is not None:
+                assert old is False and delegated is True, name
                 continue
             assert delegated is old, name
 

@@ -2617,8 +2617,11 @@ async def _telegram_metrics_tick() -> dict:
             items_out=posts,
             meta={
                 "posts": posts,
+                "coverage": result.get("coverage"),
                 "visible": result.get("visible"),
                 "requested": requested,
+                "missing_count": result.get("missing_count"),
+                "without_real_chat_id": result.get("without_real_chat_id"),
                 "reason": result.get("reason"),
             },
         )

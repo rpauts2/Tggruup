@@ -41,6 +41,7 @@ from tgfarm.db.models import (
     TelegraphMetricSnapshot,
 )
 from tgfarm.db.session import session_scope
+from tgfarm.s8_analytics.formats import _verified_material_url
 
 TELEGRAM = "telegram"
 
@@ -191,7 +192,7 @@ def collect_refs_and_measurements(
         for stat in stats:
             measurements.append(Measurement(_tg_key(stat.post_id), stat.collected_at))
 
-        cp_logs = list(
+        raw_cp_logs = list(
             session.execute(
                 select(CrosspostLog).where(
                     CrosspostLog.status == "posted",
@@ -199,6 +200,19 @@ def collect_refs_and_measurements(
                 )
             ).scalars().all()
         )
+        # Telegram receipts point back to the same primary Post row already
+        # counted above. Dzen rows count as public materials only when S7's URL
+        # validator recognizes their article permalink; other platforms keep the
+        # existing journal-based denominator until they have a material rule.
+        cp_logs = [
+            log
+            for log in raw_cp_logs
+            if log.platform != TELEGRAM
+            and (
+                log.platform != "dzen"
+                or _verified_material_url("dzen", log.url) is not None
+            )
+        ]
         for log in cp_logs:
             refs.append(
                 PublicationRef(

@@ -2819,3 +2819,453 @@ tasks:
       - 'SEAM: created_ids now survives a later cluster exception and is read by the S3 journal; S4 is called once per cluster as before.'
       - 'UNKNOWN: live effect of the existing call-budget fix; no cycle after 2026-11-22 was observed and no process was restarted.'
     next_action: 'Closed in code. Live re-measurement remains owner-only after a later owner-started farm cycle.'
+
+  - id: P46-B
+    title: Require a material URL before confirming primary VK or Dzen publication
+    description: >
+      A remote ID or a posted journal label without a URL currently satisfies
+      has_publication_evidence. Preserve the real publisher URL and fail closed
+      to publish_unknown when material-level evidence is missing.
+    priority: high
+    category: reliability
+    status: INTEGRATED
+    owner_role: Publishing-Pipeline Engineer
+    owner_agent: s7_reliability_audit
+    base_sha: 7037cf0105ba70b7ffde898e2a5262b13c70d7fe
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/dzen_web.py
+      - tgfarm/s7_publish/__init__.py
+      - tests/test_publishing_state_machine.py
+      - tests/test_maintenance_evidence_predicate_shared.py
+      - tests/test_maintenance_publication_evidence.py
+      - tests/test_publish_gate_matrix.py
+      - tests/test_w26tg_message_id.py
+    depends_on: []
+    blocked_by: []
+    p_refs: []
+    acceptance: >
+      URL-less VK/Dzen responses and posted labels cannot confirm publication;
+      malformed or nested Dzen paths cannot be canonicalized as material URLs;
+      valid material URLs from outcomes or durable journals can. Ambiguous
+      outcomes remain publish_unknown and are not automatically retried.
+    test_commands:
+      - python -m pytest -q tests/test_publishing_state_machine.py
+      - python -m pytest -q tests/test_dzen_publish_remote_id.py
+      - python -m pytest -q tests/test_maintenance_evidence_predicate_shared.py tests/test_maintenance_publication_evidence.py tests/test_publish_gate_matrix.py tests/test_w26tg_message_id.py
+    review_status: SELF_CHECKED_BY_COORDINATOR
+    integration_status: INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    tool_calls_used: null
+    started_at: '2026-12-12T18:56:24+00:00'
+    updated_at: '2026-12-12T19:44:40+00:00'
+    completed_at: '2026-12-12T19:44:40+00:00'
+    evidence:
+      - 'RED→GREEN: URL-less Dzen/VK publisher and journal fixtures failed before the URL gate and pass after it.'
+      - 'TEST_VERIFIED by agent: 358 passed across its S7 integration slice; compileall and diff-check passed.'
+      - 'TEST_VERIFIED by coordinator: state machine, Dzen remote ID, shared maintenance predicate, maintenance repair, publish gate matrix and W26 Telegram ID — 326 passed.'
+      - 'CODE_VERIFIED: Dzen canonical URLs are derived from publisher-confirmed article paths/IDs; VK URLs are validated against host and wall owner/post format; URL-less posted journals and opaque IDs cannot mark those channels published.'
+      - 'UNKNOWN: Telegram still uses message_id-only evidence; a separate P47-B implements the permalink contract.'
+      - 'FOLLOW-UP RESOLVED by P47-B: raw Dzen hrefs are validated before ID extraction; URL-less Dzen outcomes remain unknown.'
+      - 'UNKNOWN: live Dzen/VK URL confirmation; no live sessions or publication attempts were made.'
+    next_action: 'Closed for original URL-evidence scope; strict Dzen path parser hardening is tracked in P47-B.'
+
+  - id: P46-C
+    title: Retrieve Telegram metrics for requested IDs beyond the latest 200 messages
+    description: >
+      collect_post_stats can ask for 500 posts while fetch_post_stats scans only
+      the newest 200 chat messages. Fix the read path to use exact requested IDs,
+      await async connect, and expose incomplete metric coverage truthfully.
+    priority: high
+    category: reliability
+    status: INTEGRATED
+    owner_role: Analytics Engineer
+    owner_agent: s8_learning_audit
+    base_sha: 7037cf0105ba70b7ffde898e2a5262b13c70d7fe
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/tguser/__init__.py
+      - tgfarm/tg_sync.py
+      - tests/test_tg_post_stats_collection.py
+    depends_on: []
+    blocked_by: []
+    p_refs: []
+    acceptance: >
+      A known message older than the latest 200 can receive metrics through the
+      existing collector; missing messages receive no invented metrics and the
+      report names incomplete coverage. Read-only Telegram contract is retained.
+    test_commands:
+      - python -m pytest -q tests/test_tg_post_stats_collection.py
+    review_status: SELF_CHECKED_BY_COORDINATOR
+    integration_status: INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    tool_calls_used: null
+    started_at: '2026-12-12T18:56:24+00:00'
+    updated_at: '2026-12-12T19:16:55+00:00'
+    completed_at: '2026-12-12T19:16:55+00:00'
+    evidence:
+      - 'RED→GREEN: offline regression proves a requested message outside the newest 200 is fetched by ID; deleted IDs are omitted.'
+      - 'TEST_VERIFIED by agent: scoped S8 suite — 50 passed, 1 warning.'
+      - 'TEST_VERIFIED by coordinator: collection/channel/source/registry/coverage tests — 98 passed, 1 warning.'
+      - 'CODE_VERIFIED: collector returns complete/partial, visible/requested/missing_count; snapshots are written only for returned IDs.'
+      - 'CODE_VERIFIED: scheduled tick records partial status; journal coverage metadata is completed by P46-D.'
+      - 'UNKNOWN: live visibility/coverage after these fixes; Telegram session and farm were not started.'
+    next_action: 'Closed in code. Re-measure only after an owner-started metrics cycle.'
+
+  - id: P46-D
+    title: Persist Telegram metric coverage in the scheduled journal row
+    description: >
+      The collection result now names complete versus partial coverage and its
+      missing count, but the scheduled `telegram_post_metrics` row used to keep
+      only posts, visible, requested and reason. Pass the new coverage fields to
+      the durable stage metadata so dashboards and S12 can distinguish a partial
+      read from a complete one.
+    priority: high
+    category: observability
+    status: INTEGRATED
+    owner_role: Backend Engineer
+    owner_agent: coordinator
+    base_sha: 7037cf0105ba70b7ffde898e2a5262b13c70d7fe
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/pipeline.py
+      - tests/test_telegram_metrics_job.py
+      - docs/orchestration/queue.yaml
+    depends_on: []
+    blocked_by: []
+    p_refs: []
+    acceptance: >
+      A partial Telegram metrics run journals `status=partial`, `coverage`,
+      `missing_count`, and `without_real_chat_id`; complete reads preserve zero
+      missing count. This behavior is pinned through the scheduled tick.
+    test_commands:
+      - 'NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_telegram_metrics_job.py'
+      - 'NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_tg_post_stats_collection.py tests/test_telegram_metrics_job.py'
+    review_status: SELF_CHECKED_BY_COORDINATOR
+    integration_status: INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    tool_calls_used: null
+    started_at: '2026-12-12T19:13:37+00:00'
+    updated_at: '2026-12-12T19:29:38+00:00'
+    completed_at: '2026-12-12T19:29:38+00:00'
+    evidence:
+      - 'RED: scheduled tick returned partial coverage but its durable row had no `coverage` key (KeyError in the regression).'
+      - 'GREEN: tests/test_telegram_metrics_job.py — 18 passed; targeted scheduled-journal regression is included.'
+      - 'TEST_VERIFIED: combined Telegram read, collection, scheduler, registry, coverage and freshness tests — 133 passed, 1 warning.'
+      - 'SEAM: scheduled `telegram-post-metrics` tick reads coverage fields from `tg_sync.collect_post_stats` and writes them to `PipelineRun.meta`.'
+      - 'UNKNOWN: full-suite result after the concurrent S7 work; coordinator will run it after integration.'
+    next_action: 'Closed in code. Run the full repository suite after P46-B is integrated.'
+
+  - id: P47-A
+    title: Await the read-only Telegram session at every reader entry point
+    description: >
+      `tguser.connect` is async, while list_chats, fetch_messages and account_info
+      used it as an already-open async context manager. Those readers therefore
+      fail before their Telegram request. Await the connection and keep all reads
+      behind ReadOnlyClient.
+    priority: high
+    category: reliability
+    status: INTEGRATED
+    owner_role: Telegram Source Engineer
+    owner_agent: s8_learning_audit
+    base_sha: 7037cf0105ba70b7ffde898e2a5262b13c70d7fe
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/tguser/__init__.py
+      - tests/test_telegram_and_sources.py
+      - tests/test_channel_sync_job.py
+    depends_on: [P46-C]
+    blocked_by: []
+    p_refs: []
+    acceptance: >
+      Offline fake-client tests prove list_chats, fetch_messages and account_info
+      await the async connection and retain read-only enforcement. No session,
+      production database or live Telegram account is used.
+    test_commands:
+      - 'NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_telegram_and_sources.py tests/test_channel_sync_job.py'
+      - 'NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_tg_post_stats_collection.py'
+    review_status: SELF_CHECKED_BY_COORDINATOR
+    integration_status: INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    tool_calls_used: null
+    started_at: '2026-12-12T19:16:55+00:00'
+    updated_at: '2026-12-12T19:27:12+00:00'
+    completed_at: '2026-12-12T19:27:12+00:00'
+    evidence:
+      - 'RED→GREEN: fake-client tests failed on the coroutine context-manager TypeError before the three awaits were corrected.'
+      - 'TEST_VERIFIED by agent: test_telegram_and_sources.py + test_channel_sync_job.py + test_tg_post_stats_collection.py — 71 passed.'
+      - 'TEST_VERIFIED by coordinator: Telegram stats, metrics job, channel sync, source reader, collector registry, coverage and freshness — 133 passed, 1 warning.'
+      - 'SEAM: list_chats feeds channel sync, fetch_messages feeds S1, account_info feeds diagnostics; all now use the awaited ReadOnlyClient context.'
+      - 'CODE_VERIFIED: the tguser module has no remaining un-awaited connect context managers.'
+      - 'UNKNOWN: live Telegram session behavior; no account login or live network read was attempted.'
+    next_action: 'Closed in code; live read verification remains owner-session gated.'
+
+  - id: P47-B
+    title: Require a Telegram material permalink before marking the post published
+    description: >
+      P46-B enforces URL evidence for Dzen/VK, but Telegram still treats the Bot
+      API message ID alone as publication proof. Preserve the actual Message data,
+      derive a URL only from a known public username or a verified canonical
+      private channel/supergroup mapping, and fail closed when no permalink can be
+      established. Keep the returned message ID durable for reconciliation.
+    priority: high
+    category: reliability
+    status: INTEGRATED
+    owner_role: Publishing-Pipeline Engineer
+    owner_agent: s7_reliability_audit
+    base_sha: 7037cf0105ba70b7ffde898e2a5262b13c70d7fe
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/dzen_web.py
+      - tgfarm/s7_publish/__init__.py
+      - tests/test_publishing_state_machine.py
+      - tests/test_maintenance_evidence_predicate_shared.py
+      - tests/test_maintenance_publication_evidence.py
+      - tests/test_publish_gate_matrix.py
+      - tests/test_w26tg_message_id.py
+      - tests/test_telegram_permalinks.py
+      - tests/test_publish_timeout.py
+      - tests/test_dzen_publish_remote_id.py
+    depends_on: [P46-B]
+    blocked_by: []
+    p_refs: []
+    acceptance: >
+      A Telegram message ID without a verified public material URL cannot mark the
+      post published. A confirmed public/private permalink can. If no URL can be
+      established, status is publish_unknown, no blind retry occurs, and the known
+      message ID remains durable for later reconciliation. Dzen paths with extra
+      nested segments cannot be accepted as canonical material URLs. Raw Dzen hrefs
+      must be fully validated before extracting/canonicalizing IDs; a Dzen result
+      without verified material URL is journaled `unknown`, not `posted`.
+    test_commands:
+      - 'NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_telegram_permalinks.py tests/test_w26tg_message_id.py tests/test_publishing_state_machine.py tests/test_publish_gate_matrix.py tests/test_maintenance_evidence_predicate_shared.py tests/test_maintenance_publication_evidence.py tests/test_publish_timeout.py tests/test_publish_cancellation.py tests/test_primary_retry_after.py tests/test_dzen_publish_remote_id.py'
+    review_status: SELF_CHECKED_BY_COORDINATOR
+    integration_status: INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    tool_calls_used: null
+    started_at: '2026-12-12T19:49:26+00:00'
+    updated_at: '2026-12-13T08:03:35+00:00'
+    completed_at: '2026-12-13T08:03:35+00:00'
+    evidence:
+      - 'RED: permalink contract rejected 7 fixture cases before implementation; Dzen nested paths `/profile/a/abcdef` and `/b/abcdef/extra` are now covered as invalid.'
+      - 'TEST_VERIFIED by agent: S7 permalink/state/maintenance/gate/timeout/cancellation/retry slice — 343 passed; separate Dzen remote-id suite — 19 passed.'
+      - 'CODE_VERIFIED: Telegram receipt comes from matching Bot API Chat; unknown link retains message/chat identifiers and never resends. Photo/video follow-up cancellation/rejection retains the primary message receipt.'
+      - 'CODE_VERIFIED: strict Dzen material path guard allows only full `/a|b/<id>` and `/media/<publisher>/<slug>` forms.'
+      - 'RED to GREEN: raw root-relative hrefs are canonicalized only after full-path validation; malformed/nested paths remain rejected. URL-less Dzen publish outcomes are journaled `unknown` with any known ID retained.'
+      - 'TEST_VERIFIED by coordinator: full repository suite after integrated P46/P47 changes - 4573 passed, 33 skipped, 4 xfailed, 0 failed, 2 warnings, 360.39s.'
+      - 'UNKNOWN: live Telegram/Dzen publication was not attempted.'
+    next_action: 'Closed for offline implementation; live Telegram/Dzen publication remains UNKNOWN.'
+
+  - id: P47-C
+    title: Honor Retry-After on MAX preflight failures
+    description: >
+      MAX preflight HTTP 429/503 errors currently lose the response Retry-After
+      header and the adapter retries after a fixed 60 seconds. Preserve a bounded
+      parsed delay while retaining the safe fallback when no valid header exists.
+    priority: high
+    category: reliability
+    status: INTEGRATED
+    owner_role: MAX Adapter Engineer
+    owner_agent: max_retry_hardening
+    base_sha: 7037cf0105ba70b7ffde898e2a5262b13c70d7fe
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/core/retry_after.py
+      - tgfarm/max_api.py
+      - tgfarm/s9_growth/adapters.py
+      - tests/test_max_adapter.py
+    depends_on: []
+    blocked_by: []
+    p_refs: []
+    acceptance: >
+      Preflight 429/503 uses valid Retry-After delta-seconds or HTTP-date, bounded
+      to 86400 seconds. Missing or invalid values retain the 60-second default;
+      failed preflight never sends a message. HTTP-date parsing is deterministic
+      in tests and malformed or overflowing dates safely use the fallback.
+    test_commands:
+      - 'NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_max_adapter.py tests/test_max_webhook.py'
+      - 'NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_max_adapter.py tests/test_max_webhook.py tests/test_crosspost_retry_after.py tests/test_adapter_retry_after_date.py tests/test_facebook_adapter.py tests/test_tiktok_publish.py tests/test_tiktok_network_outcome.py'
+      - '.venv/Scripts/python.exe -m compileall -q tgfarm/core/retry_after.py tgfarm/max_api.py tgfarm/s9_growth/adapters.py tests/test_max_adapter.py'
+    review_status: SELF_CHECKED_BY_COORDINATOR
+    integration_status: INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    tool_calls_used: null
+    started_at: '2026-12-12T19:50:00+00:00'
+    updated_at: '2026-12-12T20:28:37+00:00'
+    completed_at: '2026-12-12T20:28:37+00:00'
+    evidence:
+      - 'RED: regression with HTTP 429 and Retry-After: 23 returned the old fixed 60-second delay.'
+      - 'GREEN: test_max_adapter.py + test_max_webhook.py — 22 passed, 1 warning, 2.84s.'
+      - 'TEST_VERIFIED by coordinator: combined MAX, shared Retry-After, Facebook and TikTok consumer suite — 32 passed, 1 warning; moved-helper compatibility consumers — 19 passed.'
+      - 'CODE_VERIFIED: shared parser handles HTTP-date with injectable fixed `now`, bounds at 86400s, returns None for invalid/overflowing dates, and is reused by MAX and S9 adapters.'
+      - 'TEST_VERIFIED by coordinator: targeted compileall and git diff --check passed.'
+      - 'UNKNOWN: live MAX endpoint behavior was not exercised.'
+    next_action: 'Closed for offline implementation; live MAX endpoint behavior remains UNKNOWN.'
+
+  - id: P47-D
+    title: Align S8 publication evidence with material URL gates
+    description: >
+      S7 and maintenance require a validated material URL for primary Telegram,
+      VK and Dzen posts, while S8 formats and coverage still use message ID or any
+      posted journal row. Apply the same evidence rule to align analytics and S12.
+    priority: high
+    category: reliability
+    status: INTEGRATED
+    owner_role: Analytics Engineer
+    owner_agent: s8_url_evidence
+    base_sha: 7037cf0105ba70b7ffde898e2a5262b13c70d7fe
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/s8_analytics/formats.py
+      - tgfarm/s8_analytics/coverage.py
+      - tgfarm/maintenance.py
+      - tests/test_formats_publication_panel.py
+      - tests/test_metrics_coverage.py
+      - tests/test_metrics_evidence_denominators.py
+      - tests/test_evidence_gated_format_lessons.py
+    depends_on: [P46-B, P47-B]
+    blocked_by: []
+    p_refs: []
+    acceptance: >
+      Telegram requires its existing message ID plus a matching verified t.me
+      permalink; VK/Dzen require a valid public wall/article URL. URL-less or
+      malformed evidence is excluded. Other platforms retain existing behavior.
+      Offline tests cover valid and invalid evidence through formats and coverage.
+    test_commands:
+      - 'NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_metrics_coverage.py tests/test_metrics_evidence_denominators.py tests/test_formats_publication_panel.py tests/test_evidence_gated_format_lessons.py'
+      - '.venv/Scripts/python.exe -m compileall -q tgfarm/s8_analytics/formats.py tgfarm/s8_analytics/coverage.py tgfarm/maintenance.py'
+    review_status: SELF_CHECKED_BY_COORDINATOR
+    integration_status: INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    tool_calls_used: null
+    started_at: '2026-12-12T20:17:00+00:00'
+    updated_at: '2026-12-13T08:03:35+00:00'
+    completed_at: '2026-12-13T08:03:35+00:00'
+    evidence:
+      - 'RED: initial S8 URL-evidence slice failed 11 cases (4 passed, 31 deselected): posted Telegram/VK/Dzen rows with missing or invalid material URLs were incorrectly evidenced.'
+      - 'GREEN: formats, coverage, denominator, and S12 learning tests — 83 passed, 1 warning, 6.77s.'
+      - 'CODE_VERIFIED: coverage validates URLs through S7 validators and batches journal/post IDs in chunks of 500; `_proof_condition` receives the existing session and bounded IDs from maintenance.'
+      - 'SEAM: formats, planner history, coverage, S12 and maintenance all share the material URL contract; Telegram requires matching message ID plus permalink.'
+      - 'TEST_VERIFIED by coordinator: full repository suite - 4573 passed, 33 skipped, 4 xfailed, 0 failed, 2 warnings, 360.39s.'
+      - 'UNKNOWN: live publication records/network behavior was not accessed.'
+    next_action: 'Closed for offline implementation; live publication evidence remains UNKNOWN.'
+
+  - id: P47-E
+    title: Align remaining S8 material-evidence readers with permalink proof
+    description: >
+      P47-D aligned formats, coverage, planner and S12, but Dzen freshness,
+      headline attribution and attribution denominators still treat any raw
+      `posted` journal row as an existing public material. New Telegram receipt
+      journal rows can also double-count the same publication already represented
+      by its primary Post row. Align evidence consumers with S7 URL validators
+      while retaining raw journal status for workflow, idempotency, retry guards
+      and explicitly operational counters.
+    priority: high
+    category: reliability
+    status: INTEGRATED
+    owner_role: Analytics Engineer
+    owner_agent: s8_url_evidence
+    base_sha: 7037cf0105ba70b7ffde898e2a5262b13c70d7fe
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/s8_analytics/freshness.py
+      - tgfarm/s8_analytics/dzen_web.py
+      - tgfarm/s8_analytics/attribution.py
+      - tests/test_dzen_analytics.py
+      - tests/test_freshness_claims.py
+      - tests/test_w24m_attribution.py
+    depends_on: [P47-B, P47-D]
+    blocked_by: []
+    p_refs: []
+    acceptance: >
+      Dzen publication/freshness/attribution claims use only URL-validated public
+      material rows, and attribution will not build a public-material denominator
+      from URL-less posted rows. Telegram's receipt journal does not add a second
+      denominator entry beside its primary Post. Raw journal states remain
+      available to retry and idempotency guards; operational event counters are
+      not silently relabeled. Offline tests cover URL-less and valid Dzen rows and
+      Telegram de-duplication for each changed evidence consumer.
+    test_commands:
+      - 'NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_dzen_analytics.py tests/test_freshness_claims.py tests/test_w24m_attribution.py'
+      - '.venv/Scripts/python.exe -m compileall -q tgfarm/s8_analytics/freshness.py tgfarm/s8_analytics/dzen_web.py tgfarm/s8_analytics/attribution.py tests/test_dzen_analytics.py tests/test_freshness_claims.py tests/test_w24m_attribution.py'
+    review_status: SELF_CHECKED_BY_COORDINATOR
+    integration_status: INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    tool_calls_used: null
+    started_at: '2026-12-12T21:32:50+00:00'
+    updated_at: '2026-12-13T08:03:35+00:00'
+    completed_at: '2026-12-13T08:03:35+00:00'
+    evidence:
+      - 'RED: four regressions reproduced: Dzen freshness counted raw posted rows, headline matching accepted URL-less rows, attribution denominator counted invalid Dzen URLs, and Telegram receipt journal doubled its primary Post.'
+      - 'GREEN: test_dzen_analytics.py + test_freshness_claims.py + test_w24m_attribution.py — 32 passed.'
+      - 'CODE_VERIFIED: Dzen freshness/headline/attribution readers use S7 URL validation; attribution excludes Telegram receipt logs because primary Post rows already represent those publications. Other platform journal behavior is preserved.'
+      - 'INDEPENDENT_REVIEW: producer audit found every current Telegram receipt is tied to its primary Post; no S9 Telegram adapter or separate receipt producer exists.'
+      - 'TEST_VERIFIED by coordinator: full repository suite - 4573 passed, 33 skipped, 4 xfailed, 0 failed, 2 warnings, 360.39s.'
+      - 'UNKNOWN: live readiness and production data were not accessed.'
+    next_action: 'Closed for offline implementation; live metrics and production data remain UNKNOWN.'
+
+  - id: P47-F
+    title: Require a public MAX permalink before confirming a crosspost
+    description: >
+      MAX currently returns `posted` when the Bot API provides a message ID, even
+      if its response has no public material link. Use the documented Message.url
+      field as the proof, validate it as a public MAX URL, and keep ambiguous sends
+      in `unknown` with the returned message ID available for reconciliation.
+    priority: high
+    category: reliability
+    status: INTEGRATED
+    owner_role: Publishing-Pipeline Engineer
+    owner_agent: coordinator
+    base_sha: 7037cf0105ba70b7ffde898e2a5262b13c70d7fe
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/s7_publish/__init__.py
+      - tgfarm/s9_growth/adapters.py
+      - tests/test_max_adapter.py
+    depends_on: [P47-C]
+    blocked_by: []
+    p_refs: []
+    acceptance: >
+      A MAX send with an ID but no verified public post URL is `unknown`, retains
+      the remote ID, and keeps the crosspost claim until reconciliation. A URL is
+      accepted only from the documented MAX Message.url field when it is HTTPS on
+      max.ru and has a non-root public path without credentials, query, fragment,
+      or path traversal. Adapter tests cover valid and invalid links and the
+      no-permalink ambiguous outcome.
+    test_commands:
+      - 'NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_max_adapter.py tests/test_publish_gate_matrix.py tests/test_crosspost_claim_gate_journal.py tests/test_publishing_state_machine.py'
+      - '.venv/Scripts/python.exe -m compileall -q tgfarm/s7_publish/__init__.py tgfarm/s9_growth/adapters.py tests/test_max_adapter.py'
+    review_status: SELF_CHECKED_BY_COORDINATOR
+    integration_status: INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    tool_calls_used: null
+    started_at: '2026-12-13T07:40:00+00:00'
+    updated_at: '2026-12-13T08:03:35+00:00'
+    completed_at: '2026-12-13T08:03:35+00:00'
+    evidence:
+      - 'RED: missing MAX Message.url with a returned mid was incorrectly `posted`; new regression failed before the change.'
+      - 'DOCS_VERIFIED: official MAX Bot API describes Message.url as the public link to a message or channel post and says it is absent for dialogs and group chats.'
+      - 'GREEN: S7 validator now accepts only a strict public max.ru URL; missing/invalid links return `unknown` while preserving the mid. `log_result` retains unknown claims for reconciliation.'
+      - 'TEST_VERIFIED by coordinator: MAX, URL-gate, claim journal and publication state slice - 311 passed, 0 failed in 6.11s.'
+      - 'INDEPENDENT_REVIEW: no blocking issue; reviewer confirmed MAX URL semantics and unknown-claim retention.'
+      - 'TEST_VERIFIED by coordinator: full repository suite - 4573 passed, 33 skipped, 4 xfailed, 0 failed, 2 warnings, 360.39s.'
+      - 'UNKNOWN: live MAX endpoint behavior was not exercised.'
+    next_action: 'Closed for offline implementation; live MAX publication remains UNKNOWN.'

@@ -87,12 +87,12 @@ UNRULLED = "unrulled"
 #: the rules `maintenance.publication_evidence_repair` already applies when it
 #: moves such rows to `publish_unknown`; naming them here is what lets a report
 #: show the phantom rows instead of waiting for the sweep to remove them.
-#: * telegram — the Bot API returns a message id for every accepted message;
-#: * dzen / vk — the publisher journals `posted` only once the remote side
-#:   accepted the article. A `posted` row without an id or url still counts: that
-#:   is a real publication whose identifier the parser never found.
-RULE_MESSAGE_ID = "posts.tg_message_id"
-RULE_JOURNAL = "crosspost_logs.status = 'posted'"
+#: * telegram — a Bot API message id and a matching verified t.me permalink;
+#: * dzen / vk — a `posted` journal row must carry a valid material URL, exactly
+#:   as S7 requires before it confirms the publication. A status or ID alone is
+#:   attributable history, not evidence for a format lesson.
+RULE_MESSAGE_ID = "posts.tg_message_id + matching Telegram material permalink"
+RULE_JOURNAL = "crosspost_logs.status = 'posted' and verified material URL"
 EVIDENCE_RULES: dict[str, str] = {
     "telegram": RULE_MESSAGE_ID,
     "dzen": RULE_JOURNAL,
@@ -106,6 +106,22 @@ _JOURNAL_STATUS = "posted"
 #: adds: `never` would be a lie about a row nobody checked, and `ok` would be a
 #: lie about a row nobody could check.
 EVIDENCE_UNRULLED = "unknown"
+
+
+def _verified_material_url(
+    platform: str, value: Any, *, message_id: Any = None,
+) -> str | None:
+    """Ask the primary publisher's URL owner instead of copying its parser.
+
+    Import lazily: S8 reports are read without constructing the publisher. The
+    validated path/domain contract must still be the same one S7 and maintenance
+    use before they trust a publication.
+    """
+    from tgfarm import s7_publish
+
+    if platform == "telegram":
+        return s7_publish._verified_telegram_permalink(value, message_id)
+    return s7_publish._verified_material_url(platform, value)
 
 
 def _rate(total: float, size: int) -> float | None:
@@ -146,8 +162,13 @@ def _publication_buckets(session: Any, posts: Sequence[Any]) -> dict[int, str]:
     wanted: dict[str, set[str]] = {}
     for row in posts:
         platform = str(row.platform or "").strip().lower()
-        if EVIDENCE_RULES.get(platform) == RULE_JOURNAL:
+        if EVIDENCE_RULES.get(platform) in {RULE_JOURNAL, RULE_MESSAGE_ID}:
             wanted.setdefault(platform, set()).add(str(row.public_id))
+    message_ids = {
+        str(row.public_id): row.tg_message_id
+        for row in posts
+        if str(row.platform or "").strip().lower() == "telegram"
+    }
 
     journaled: dict[str, set[str]] = {}
     for platform, public_ids in wanted.items():
@@ -157,15 +178,18 @@ def _publication_buckets(session: Any, posts: Sequence[Any]) -> dict[int, str]:
             chunk = ordered[start : start + _IN_CHUNK]
             found |= {
                 str(value)
-                for (value,) in session.execute(
-                    select(CrosspostLog.post_public_id)
+                for value, url in session.execute(
+                    select(CrosspostLog.post_public_id, CrosspostLog.url)
                     .where(
                         CrosspostLog.platform == platform,
                         CrosspostLog.status == _JOURNAL_STATUS,
                         CrosspostLog.post_public_id.in_(chunk),
+                        CrosspostLog.url.isnot(None),
                     )
-                    .distinct()
                 ).all()
+                if _verified_material_url(
+                    platform, url, message_id=message_ids.get(str(value)),
+                ) is not None
             }
         journaled[platform] = found
 
@@ -176,7 +200,12 @@ def _publication_buckets(session: Any, posts: Sequence[Any]) -> dict[int, str]:
         if rule is None:
             bucket = UNRULLED
         elif rule == RULE_MESSAGE_ID:
-            bucket = EVIDENCED if row.tg_message_id is not None else UNEVIDENCED
+            bucket = (
+                EVIDENCED
+                if row.tg_message_id is not None
+                and str(row.public_id) in journaled.get(platform, set())
+                else UNEVIDENCED
+            )
         elif str(row.public_id) in journaled.get(platform, set()):
             bucket = EVIDENCED
         else:

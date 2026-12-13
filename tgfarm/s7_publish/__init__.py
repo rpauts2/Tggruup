@@ -15,7 +15,9 @@ the clearest tell of an automated network.
 from __future__ import annotations
 
 import asyncio
+import re
 import random
+from dataclasses import dataclass
 from contextlib import suppress
 from email.utils import parsedate_to_datetime
 import uuid
@@ -23,6 +25,7 @@ from datetime import UTC, datetime, timedelta
 from math import ceil
 from pathlib import Path
 from typing import Any, get_args
+from urllib.parse import urlsplit
 
 from sqlalchemy import func, select, update
 
@@ -660,6 +663,124 @@ def _recordable_message_id(value: Any) -> int | None:
     return message_id if message_id > 0 else None
 
 
+@dataclass(frozen=True)
+class TelegramPublishReceipt:
+    """The Bot API fields needed to identify one delivered Telegram message."""
+
+    message_id: int | None
+    chat_id: int | None
+    chat_type: str | None
+    chat_username: str | None
+    url: str | None
+
+
+class TelegramPartialSendError(PublishError):
+    """The primary Telegram message landed but its follow-up text did not."""
+
+    def __init__(self, receipt: TelegramPublishReceipt) -> None:
+        super().__init__("Telegram accepted the primary media message but the follow-up failed")
+        self.telegram_receipt = receipt
+
+
+async def _close_telegram_session(bot: Any) -> None:
+    try:
+        await bot.session.close()
+    except Exception as exc:  # noqa: BLE001 - cleanup after a confirmed remote send
+        log.warning("telegram session close failed after send: %s", type(exc).__name__)
+
+
+async def _close_after_telegram_delivery(
+    bot: Any, receipt: TelegramPublishReceipt
+) -> None:
+    try:
+        await _close_telegram_session(bot)
+    except asyncio.CancelledError as exc:
+        raise TelegramPartialSendError(receipt) from exc
+
+
+def _message_field(value: Any, key: str) -> Any:
+    return value.get(key) if isinstance(value, dict) else getattr(value, key, None)
+
+
+def _telegram_publish_receipt(message: Any, expected_chat_id: Any) -> TelegramPublishReceipt:
+    """Extract a receipt and derive a link only from the returned Bot API Chat.
+
+    Bot API chat ids can be reused for sending, but a message id alone is not a
+    public reference. The chat must be present, match the requested destination,
+    and be a channel/supergroup before a Telegram permalink can be constructed.
+    """
+    if isinstance(message, TelegramPublishReceipt):
+        # Re-derive the URL from the receipt fields instead of trusting its URL.
+        message = {
+            "message_id": message.message_id,
+            "chat": {
+                "id": message.chat_id,
+                "type": message.chat_type,
+                "username": message.chat_username,
+            },
+        }
+    # Telegram returns a list for sendMediaGroup; the first Message is the
+    # album's primary item and remains the analytics/journal key.
+    if isinstance(message, (list, tuple)):
+        message = message[0] if message else None
+    message_id = _recordable_message_id(message)
+    chat = _message_field(message, "chat") if message is not None else None
+    returned_chat_id = real_tg_chat_id(_message_field(chat, "id")) if chat is not None else None
+    chat_type_value = _message_field(chat, "type") if chat is not None else None
+    chat_type = str(chat_type_value).strip().lower() if chat_type_value is not None else None
+    username_value = _message_field(chat, "username") if chat is not None else None
+    username = str(username_value).strip() if username_value else None
+    requested_chat_id = real_tg_chat_id(expected_chat_id)
+    chat_id = returned_chat_id if returned_chat_id == requested_chat_id else None
+
+    url = None
+    if (
+        message_id is not None
+        and chat_id is not None
+        and chat_type in {"channel", "supergroup"}
+    ):
+        if username and re.fullmatch(r"[A-Za-z0-9_]{5,32}", username):
+            url = f"https://t.me/{username}/{message_id}"
+        elif not username and -1_997_852_516_352 <= chat_id <= -1_000_000_000_001:
+            mtproto_channel_id = -chat_id - 1_000_000_000_000
+            if mtproto_channel_id > 0:
+                url = f"https://t.me/c/{mtproto_channel_id}/{message_id}"
+
+    return TelegramPublishReceipt(
+        message_id=message_id,
+        chat_id=chat_id,
+        chat_type=chat_type,
+        chat_username=username,
+        url=url,
+    )
+
+
+def _verified_telegram_permalink(value: Any, message_id: Any) -> str | None:
+    """Accept only a Telegram message URL whose final path is this message id."""
+    expected_id = _recordable_message_id(message_id)
+    if expected_id is None or not isinstance(value, str):
+        return None
+    try:
+        parsed = urlsplit(value.strip())
+        if (
+            parsed.scheme.lower() != "https"
+            or (parsed.hostname or "").lower() != "t.me"
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.port not in (None, 443)
+            or parsed.query
+            or parsed.fragment
+        ):
+            return None
+    except (TypeError, ValueError):
+        return None
+    path = parsed.path
+    match = re.fullmatch(r"/(?:[A-Za-z0-9_]{5,32}|c/[1-9][0-9]*)/([1-9][0-9]*)", path)
+    if not match or int(match.group(1)) != expected_id:
+        return None
+    return f"https://t.me{path}"
+
+
 class TelegramPublisher:
     def __init__(self) -> None:
         self._bot = None
@@ -675,16 +796,16 @@ class TelegramPublisher:
         self._bot = Bot(token=self._settings.telegram_bot_token)
         return self._bot
 
-    async def send_video(self, chat_id: int, text: str, video_path: str) -> int | None:
+    async def send_video(self, chat_id: int, text: str, video_path: str) -> TelegramPublishReceipt:
         """Video first, caption on the message, remainder as a follow-up.
 
         Bot API caps uploads at 50 MB and captions at 1024 chars, so the text is
         split rather than silently truncated.
 
-        Returns the id of the message the video landed in — the pair the stats
-        collector asks Telegram about — or `None` when the platform gave no usable
-        id back. It does not raise for that: `_publish_one` has to state the
-        outcome itself, as `publish_unknown`, rather than lose it here. The
+        Returns a receipt for the video message the stats collector asks Telegram
+        about, or an empty receipt when the platform gave no usable id. It does not
+        raise for that: `_publish_one` records an unverified outcome as
+        `publish_unknown` rather than losing it. The
         follow-up text message has its own id, which this farm does not record:
         one post, one measurable message (see `_publish_one`).
         """
@@ -704,20 +825,24 @@ class TelegramPublisher:
             caption=truncate(text, CAPTION_LIMIT),
             supports_streaming=True,
         )
+        receipt = _telegram_publish_receipt(message, chat_id)
         if len(text) > CAPTION_LIMIT:
-            await bot.send_message(chat_id=chat_id, text=text[CAPTION_LIMIT:])
-        await bot.session.close()
-        return _recordable_message_id(message)
+            try:
+                await bot.send_message(chat_id=chat_id, text=text[CAPTION_LIMIT:])
+            except asyncio.CancelledError as exc:
+                await _close_after_telegram_delivery(bot, receipt)
+                raise TelegramPartialSendError(receipt) from exc
+            except Exception as exc:  # noqa: BLE001 - primary media already landed
+                await _close_after_telegram_delivery(bot, receipt)
+                raise TelegramPartialSendError(receipt) from exc
+        await _close_after_telegram_delivery(bot, receipt)
+        return receipt
 
-    async def send(self, chat_id: int, text: str, media_path: str | None) -> int | None:
-        """Deliver one post and hand back the id the platform gave for it.
+    async def send(self, chat_id: int, text: str, media_path: str | None) -> TelegramPublishReceipt:
+        """Deliver one post and hand back the Bot API evidence for it.
 
-        `int | None`, and the `None` is a fact about the platform's answer, not a
-        default: the Bot API returns a `Message` with a `message_id` for everything
-        it accepts, so no id means either nothing was accepted or the reply was
-        shaped differently than documented. The caller must not be able to read
-        that as a success, which is why the return value is normalized here rather
-        than passed through raw.
+        A `message_id` alone cannot confirm a public publication. The returned
+        `Chat` must match the destination before a permalink can be derived.
         """
         from aiogram.types import FSInputFile
 
@@ -732,13 +857,22 @@ class TelegramPublisher:
             photo = FSInputFile(media_path, filename=Path(media_path).name)
             caption = truncate(text, CAPTION_LIMIT)
             message = await bot.send_photo(chat_id=chat_id, photo=photo, caption=caption)
+            receipt = _telegram_publish_receipt(message, chat_id)
             if len(text) > CAPTION_LIMIT:
-                await bot.send_message(chat_id=chat_id, text=text[CAPTION_LIMIT:])
+                try:
+                    await bot.send_message(chat_id=chat_id, text=text[CAPTION_LIMIT:])
+                except asyncio.CancelledError as exc:
+                    await _close_after_telegram_delivery(bot, receipt)
+                    raise TelegramPartialSendError(receipt) from exc
+                except Exception as exc:  # noqa: BLE001 - primary media already landed
+                    await _close_after_telegram_delivery(bot, receipt)
+                    raise TelegramPartialSendError(receipt) from exc
         else:
             message = await bot.send_message(chat_id=chat_id, text=text)
+            receipt = _telegram_publish_receipt(message, chat_id)
 
-        await bot.session.close()
-        return _recordable_message_id(message)
+        await _close_after_telegram_delivery(bot, receipt)
+        return receipt
 
     async def health(self) -> dict:
         settings = get_settings()
@@ -848,7 +982,12 @@ async def _publish_vk(post_id: int, text: str) -> dict:
     if result.status != JOURNAL_STATUS_POSTED:
         raise PublishError(f"vk: {result.error or result.status}")
     log.info("vk published: %s", result.url or result.remote_id)
-    return {"ok": True, "message_id": None, "remote_id": result.remote_id}
+    return {
+        "ok": True,
+        "message_id": None,
+        "remote_id": result.remote_id,
+        "url": result.url,
+    }
 
 
 async def _publish_dzen(
@@ -888,7 +1027,11 @@ async def _publish_dzen(
             truncate(title, 90),
             inline_images if inline_images is not None else (inline_image or "none"),
         )
-        return {"ok": True, "message_id": None, "remote_id": result.remote_id}
+        return {
+            "ok": True,
+            "message_id": None,
+            "remote_id": result.remote_id,
+        }
 
     if inline_images is None:
         inline_images = [(inline_image, inline_caption)] if inline_image else []
@@ -909,32 +1052,45 @@ async def _publish_dzen(
     )
     from tgfarm.dzen_web import canonical_publication_url, publication_ref
 
-    # The identifier is only worth anything if it reaches the journal. A page that
-    # named a URL but not in the shape the publisher parses still carries the id,
-    # and an id without a URL is still exact, so both columns are completed from
-    # whichever one exists before the row is written.
-    remote_id = published.remote_id or publication_ref(published.url)
-    url = canonical_publication_url(remote_id) or published.url
+    # Derive a share URL only from the article URL the browser verified, or from
+    # a valid article ID returned with the UI confirmation. Malformed IDs remain
+    # journal facts, never material URLs or publication evidence.
+    from tgfarm.dzen_web import _verified_publication_ref
+
+    reference = _verified_publication_ref(published.url)
+    if reference is None and published.remote_id:
+        # A valid opaque ID returned by the UI confirmation can be canonicalized;
+        # malformed IDs remain journal facts but never become links.
+        reference = _verified_publication_ref(published.remote_id)
+    remote_id = reference or published.remote_id
+    url = canonical_publication_url(reference) if reference else None
+    journal_url = url or _dzen_reconciliation_url(published.url)
     result = CrosspostResult(
         platform="dzen",
-        status=JOURNAL_STATUS_POSTED,
+        status=JOURNAL_STATUS_POSTED if url else JOURNAL_STATUS_UNKNOWN,
         remote_id=remote_id,
-        url=url,
+        url=journal_url,
     )
     log_result(public_id, result)
-    if remote_id:
-        log.info("dzen published: %s", url or remote_id)
+    if url:
+        log.info("dzen published: %s", url)
     else:
-        # Not a failure: the article is live. It is the loss of the attribution
-        # key, which leaves S8 to match this post by headline alone.
+        # The UI may have accepted the article, but without a verified material
+        # URL it cannot be claimed as posted. Keep any returned ID and require
+        # reconciliation before retry.
         log.warning(
-            "dzen published %s without an article id; S8 must attribute it by headline",
+            "dzen publish for %s has no verified material URL; journalled unknown",
             public_id,
         )
 
     # Mirror a Dzen post to VK only when VK has no channel of its own.
     if _vk_has_own_channel():
-        return {"ok": True, "message_id": None, "remote_id": result.remote_id}
+        return {
+            "ok": True,
+            "message_id": None,
+            "remote_id": result.remote_id,
+            "url": url,
+        }
 
     try:
         from tgfarm.core.schemas import CrosspostResult as _CR
@@ -957,7 +1113,12 @@ async def _publish_dzen(
     except Exception as exc:  # noqa: BLE001
         log.warning("vk mirror from dzen failed: %s", redact_sensitive_text(exc, limit=180))
 
-    return {"ok": True, "message_id": None, "remote_id": result.remote_id}
+    return {
+        "ok": True,
+        "message_id": None,
+        "remote_id": result.remote_id,
+        "url": url,
+    }
 
 
 def _claim_post(post_id: int) -> bool:
@@ -1457,6 +1618,18 @@ async def _await_publish(
         return task.result()
     task.cancel()
     done, pending = await asyncio.wait({task}, timeout=grace)
+    if task in done and not task.cancelled():
+        try:
+            task.result()
+        except TelegramPartialSendError:
+            # The publisher converted cancellation of a follow-up into a durable
+            # primary-message receipt, so the caller can park and reconcile it.
+            raise
+        except Exception:
+            # A transport that suppresses cancellation may either fail or return a
+            # plausible result while unwinding. Once the send deadline elapsed,
+            # neither outcome can confirm whether the remote side accepted it.
+            pass
     if pending:
         log.error(
             "publish worker ignored cancellation for %s (%s); abandoning it to keep the tick alive",
@@ -1474,6 +1647,87 @@ def _dry_run_remote_id(platform: str, post_id: int) -> str:
     return f"dry-{post_id}" if platform == "dzen" else f"dry-{platform}-{post_id}"
 
 
+def _verified_material_url(platform: str, value: Any) -> str | None:
+    """Normalize only a URL that identifies a public material on its site.
+
+    A successful button click, an intermediate HTTP response, or an opaque ID is
+    not a publication URL. Dzen exposes article paths, VK wall URLs carry both
+    owner and post IDs, and MAX returns a public message URL for a channel post.
+    """
+    try:
+        parsed = urlsplit(str(value or "").strip())
+        if (
+            parsed.scheme.lower() != "https"
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.port not in (None, 443)
+        ):
+            return None
+    except (TypeError, ValueError):
+        return None
+
+    hostname = (parsed.hostname or "").lower()
+    if platform == "dzen" and hostname == "dzen.ru":
+        valid_article_path = re.fullmatch(r"/(?:a|b)/[A-Za-z0-9_-]{6,}", parsed.path)
+        valid_media_path = re.fullmatch(
+            r"/media/[A-Za-z0-9_.-]{1,128}/[A-Za-z0-9_-]{6,}", parsed.path
+        )
+        if not (valid_article_path or valid_media_path):
+            return None
+        from tgfarm.dzen_web import canonical_publication_url, publication_ref
+
+        reference = publication_ref(parsed.path)
+        return canonical_publication_url(reference) if reference else None
+
+    if platform == "max" and hostname == "max.ru":
+        # The MAX Bot API's Message.url is documented as the public link to the
+        # message/channel post. Keep only the public site host and path; API or
+        # upload URLs and query-bearing links are not publication evidence.
+        if (
+            parsed.path in {"", "/"}
+            or parsed.path.startswith("//")
+            or any(part in {".", ".."} for part in parsed.path.split("/"))
+            or parsed.query
+            or parsed.fragment
+        ):
+            return None
+        return f"https://max.ru{parsed.path}"
+
+    if platform == "vk" and hostname in {"vk.com", "www.vk.com"}:
+        match = re.fullmatch(r"/wall(-?\d+)_([1-9]\d*)", parsed.path)
+        if match and int(match.group(1)) != 0:
+            return f"https://vk.com/wall{int(match.group(1))}_{int(match.group(2))}"
+    return None
+
+
+def _dzen_reconciliation_url(value: Any) -> str | None:
+    """Keep a safe Dzen URL shape for reconciliation without calling it proof."""
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw or len(raw) > 2000:
+        return None
+    try:
+        parsed = urlsplit(raw)
+        if parsed.scheme or parsed.netloc:
+            if (
+                parsed.scheme.lower() != "https"
+                or (parsed.hostname or "").lower() not in {"dzen.ru", "www.dzen.ru"}
+                or parsed.username is not None
+                or parsed.password is not None
+                or parsed.port not in (None, 443)
+            ):
+                return None
+            return f"https://dzen.ru{parsed.path}" if parsed.path else None
+        if not parsed.path.startswith("/") or parsed.path.startswith("//"):
+            return None
+        if re.search(r"[\s<>\"']", parsed.path):
+            return None
+        return parsed.path
+    except (TypeError, ValueError):
+        return None
+
+
 def has_publication_evidence(
     session,
     *,
@@ -1482,60 +1736,50 @@ def has_publication_evidence(
     post_id: int,
     message_id: Any,
     remote_id: Any = None,
+    published_url: Any = None,
 ) -> bool:
-    """True when the destination now holds something this row can point at.
+    """True when this primary publication has a verifiable public URL.
 
     The claim "`published`" is the denominator of every evidence number
     downstream — `format_performance`, `measurement_coverage`, the S12 lessons,
-    the panel cards — so it may only be written when at least one of three
-    measurable facts holds:
+    the panel cards — so it may only be written when a destination-specific,
+    measurable fact holds:
 
-    * `message_id` is not `None`. Telegram's Bot API returns it for every message
-      it accepted, and `maintenance.publication_evidence_repair` names a
-      `published` row with `tg_message_id IS NULL` as the original defect (15 live
-      rows on 2026-10-26);
-    * the platform returned a real remote id. `dry-*` placeholders are not that:
-      they are what the off-mode adapters invent, and `_publish_dzen` /
-      `_publish_vk` hand them back with `ok=True`;
-    * the crosspost journal holds a `posted` row for this post and platform. That
-      is where Dzen and VK leave their identifier — the publishers call
-      `log_result()` rather than writing a column on the post — and `maintenance`
-      already counts such a row as evidence. Measured on the live base 2026-11-05:
-      35 of the 57 `published` Dzen rows have such a journal row and 27 of those
-      carry an empty `remote_id`, so treating a missing *id* as a missing
-      *publication* would un-publish real work; VK is 403 of 403 and Telegram 0 of
-      15, which is the class `publication_evidence_repair` was written for.
-
-    Telegram is held to the first test alone: it is the only platform whose
-    publications this database can point at, so the journal cannot vouch for it.
+    Telegram requires a positive Bot API message id and a matching permalink
+    derived from the returned Chat. Dzen and VK require a valid public material
+    URL either from the primary publisher or from the durable `posted` journal
+    row. A remote ID alone and a `posted` status with no URL cannot prove where
+    the material is.
     """
-    if message_id is not None:
-        return True
     if platform == "telegram":
-        # Nothing else can stand in for a Telegram message id, and this is the one
-        # place the claim "`published`" is earned for Telegram. The journal is not
-        # consulted: `s9_growth.adapters.ADAPTERS` has no `telegram` key (the bot
-        # path is the only Telegram publisher), so a `posted` row for Telegram can
-        # only be legacy or hand-written — and even then it is no help downstream,
-        # because `tg_sync.collect_post_stats` pairs `(chat id, tg_message_id)` and
-        # a Telegram publication with no id stays unmeasurable whatever a journal
-        # row asserts. Live on 2026-11-06: 15 Telegram rows, 0 of them askable.
-        return False
-    text = str(remote_id or "").strip()
-    if text and text != _dry_run_remote_id(platform, post_id):
-        return True
-    return (
-        session.execute(
-            select(CrosspostLogRow.id)
-            .where(
+        if _verified_telegram_permalink(published_url, message_id) is not None:
+            return True
+        journal_urls = session.execute(
+            select(CrosspostLogRow.url).where(
                 CrosspostLogRow.post_public_id == public_id,
-                CrosspostLogRow.platform == platform,
+                CrosspostLogRow.platform == "telegram",
                 CrosspostLogRow.status == JOURNAL_STATUS_POSTED,
+                CrosspostLogRow.url.is_not(None),
             )
-            .limit(1)
-        ).scalar_one_or_none()
-        is not None
-    )
+        ).scalars().all()
+        return any(
+            _verified_telegram_permalink(value, message_id) is not None
+            for value in journal_urls
+        )
+    if platform not in {"dzen", "vk"}:
+        # Do not alter evidence behavior for destinations outside this S7 fix.
+        return message_id is not None
+    if _verified_material_url(platform, published_url) is not None:
+        return True
+    journal_urls = session.execute(
+        select(CrosspostLogRow.url).where(
+            CrosspostLogRow.post_public_id == public_id,
+            CrosspostLogRow.platform == platform,
+            CrosspostLogRow.status == JOURNAL_STATUS_POSTED,
+            CrosspostLogRow.url.is_not(None),
+        )
+    ).scalars().all()
+    return any(_verified_material_url(platform, value) for value in journal_urls)
 
 
 def _dry_run_reason(platform: str, settings: Any) -> str | None:
@@ -1592,6 +1836,23 @@ def _journal_primary_dry_run(public_id: str, platform: str, post_id: int) -> boo
         ),
     )
     return True
+
+
+def _journal_telegram_receipt(
+    session, public_id: str, receipt: TelegramPublishReceipt
+) -> None:
+    """Persist the Bot API receipt for later publication reconciliation."""
+    message_id = receipt.message_id
+    permalink = _verified_telegram_permalink(receipt.url, message_id)
+    session.add(
+        CrosspostLogRow(
+            post_public_id=public_id,
+            platform="telegram",
+            status=JOURNAL_STATUS_POSTED if permalink else JOURNAL_STATUS_UNKNOWN,
+            remote_id=str(message_id) if message_id is not None else None,
+            url=permalink,
+        )
+    )
 
 
 async def _publish_one(
@@ -1666,6 +1927,8 @@ async def _publish_one(
     message_id = None
     #: Where Dzen and VK put their identifier: on the journal, not on the post.
     remote_id: Any = None
+    published_url: Any = None
+    telegram_receipt: TelegramPublishReceipt | None = None
     try:
         if not settings.live:
             # Unreachable by construction, and stated as the raw fact rather than
@@ -1702,6 +1965,7 @@ async def _publish_one(
             )
             message_id = outcome.get("message_id")
             remote_id = outcome.get("remote_id")
+            published_url = outcome.get("url")
         elif platform == "vk":
             outcome = await _await_publish(
                 _publish_vk(post_id, text),
@@ -1711,13 +1975,17 @@ async def _publish_one(
             )
             message_id = outcome.get("message_id")
             remote_id = outcome.get("remote_id")
+            published_url = outcome.get("url")
         elif settings.live and settings.telegram_bot_token:
-            message_id = await _await_publish(
+            send_result = await _await_publish(
                 PUBLISHER.send(real_tg_chat_id(target), text, media),
                 timeout_s=budget,
                 platform=platform,
                 post_id=post_id,
             )
+            telegram_receipt = _telegram_publish_receipt(send_result, target)
+            message_id = telegram_receipt.message_id
+            published_url = telegram_receipt.url
         else:
             # Unreachable by construction: `_dry_run_reason` returned for every
             # telegram post the farm could not actually send. Landing here means
@@ -1727,11 +1995,12 @@ async def _publish_one(
             raise PublishError(
                 "telegram send branch reached while the farm cannot publish"
             )
-    except asyncio.CancelledError:
+    except asyncio.CancelledError as exc:
         # Cancellation can happen during shutdown or a watchdog recovery. The
         # remote side effect may already have happened, so never leave a live
         # heartbeat behind and never put this post straight back in the queue.
         await _stop_publish_heartbeat(heartbeat_task)
+        cancelled_receipt = getattr(exc, "telegram_receipt", None)
         with session_scope() as session:
             post = session.get(PostRow, post_id)
             # `publisher_owns`, spelled as the predicate so the one guard that
@@ -1740,6 +2009,17 @@ async def _publish_one(
                 post.status = canonical_post_status(STATUS_PUBLISH_UNKNOWN)
                 post.publish_heartbeat_at = None
                 post.publish_error = "publisher task cancelled; verify platform before retry"
+            if (
+                post
+                and post.status == STATUS_PUBLISH_UNKNOWN
+                and platform == "telegram"
+                and isinstance(cancelled_receipt, TelegramPublishReceipt)
+            ):
+                if cancelled_receipt.message_id is not None:
+                    post.tg_message_id = cancelled_receipt.message_id
+                if cancelled_receipt.chat_id is not None:
+                    post.tg_chat_id = cancelled_receipt.chat_id
+                _journal_telegram_receipt(session, public_id, cancelled_receipt)
         log.error(
             "publish task cancelled for %s (%s); reconciliation required",
             post_id,
@@ -1748,6 +2028,10 @@ async def _publish_one(
         raise
     except Exception as exc:  # noqa: BLE001 - retry later
         await _stop_publish_heartbeat(heartbeat_task)
+        if platform == "telegram" and isinstance(exc, TelegramPartialSendError):
+            telegram_receipt = _telegram_publish_receipt(exc.telegram_receipt, target)
+            message_id = telegram_receipt.message_id
+            published_url = telegram_receipt.url
         retry_min = 5
         if platform == "dzen":
             from tgfarm.dzen_web import DzenCaptcha, DzenNotLoggedIn
@@ -1761,7 +2045,7 @@ async def _publish_one(
                 "publish deadline exceeded for %s (%s): %s", post_id, platform, error_text
             )
         # A timeout/reset after sending may mean the platform already accepted it.
-        ambiguous = _is_ambiguous_publish_error(exc)
+        ambiguous = isinstance(exc, TelegramPartialSendError) or _is_ambiguous_publish_error(exc)
         permanent = _is_permanent_publish_error(exc)
         retry_after_seconds = _publish_retry_after_seconds(exc)
         lower_error = raw_error_text.lower()
@@ -1790,12 +2074,28 @@ async def _publish_one(
                         f"publish failure not recorded: row is {post.status!r}, not "
                         f"{STATUS_PUBLISHING!r}; its outcome already belongs to another path"
                     )
+                    if (
+                        post.status == STATUS_PUBLISH_UNKNOWN
+                        and platform == "telegram"
+                        and telegram_receipt is not None
+                    ):
+                        if message_id is not None:
+                            post.tg_message_id = message_id
+                        if telegram_receipt.chat_id is not None:
+                            post.tg_chat_id = telegram_receipt.chat_id
+                        _journal_telegram_receipt(session, public_id, telegram_receipt)
                 else:
                     post.publish_error = error_text[:400]
                     post.publish_heartbeat_at = None
                     if ambiguous:
                         post.status = canonical_post_status(STATUS_PUBLISH_UNKNOWN)
                         # Keep scheduled_at as the start timestamp for this attempt.
+                        if platform == "telegram" and telegram_receipt is not None:
+                            if message_id is not None:
+                                post.tg_message_id = message_id
+                            if telegram_receipt.chat_id is not None:
+                                post.tg_chat_id = telegram_receipt.chat_id
+                            _journal_telegram_receipt(session, public_id, telegram_receipt)
                     elif permanent or attempts >= max_attempts:
                         # Stop retrying a definite failure after the configured cap.
                         # The operator can explicitly requeue it after fixing the cause.
@@ -1887,6 +2187,16 @@ async def _publish_one(
                         row.publish_heartbeat_at = None
                         row.publish_error = refusal[:400]
                         refusal += f"; parked as {STATUS_PUBLISH_UNKNOWN} so it is not sent twice"
+                    if (
+                        row.status == STATUS_PUBLISH_UNKNOWN
+                        and platform == "telegram"
+                        and telegram_receipt is not None
+                    ):
+                        if message_id is not None:
+                            row.tg_message_id = message_id
+                        if telegram_receipt.chat_id is not None:
+                            row.tg_chat_id = telegram_receipt.chat_id
+                        _journal_telegram_receipt(session, public_id, telegram_receipt)
                     break
                 if not has_publication_evidence(
                     session,
@@ -1895,6 +2205,7 @@ async def _publish_one(
                     post_id=post_id,
                     message_id=message_id,
                     remote_id=remote_id,
+                    published_url=published_url,
                 ):
                     # Nothing was sent, or something was sent and no identifier
                     # came back — either way there is nothing to point at. The
@@ -1902,22 +2213,52 @@ async def _publish_one(
                     # already moves these rows to after the fact.
                     row.status = canonical_post_status(STATUS_PUBLISH_UNKNOWN)
                     row.publish_heartbeat_at = None
+                    if platform == "telegram" and telegram_receipt is not None:
+                        if message_id is not None:
+                            row.tg_message_id = message_id
+                        if telegram_receipt.chat_id is not None:
+                            row.tg_chat_id = telegram_receipt.chat_id
+                        _journal_telegram_receipt(session, public_id, telegram_receipt)
                     unmeasurable = (
-                        "; with no message id the stats collector cannot pair this "
-                        "post with a chat, so it is unmeasurable rather than measured"
-                        if platform == "telegram"
+                        (
+                            "; with no message id the stats collector cannot pair this "
+                            "post with a chat, so it is unmeasurable rather than measured"
+                        )
+                        if platform == "telegram" and message_id is None
                         else ""
                     )
-                    row.publish_error = (
-                        f"{platform} returned ok with no remote identifier of any kind "
-                        "(no message id, no non-placeholder remote id, no journalled "
-                        f"`posted` row){unmeasurable}; verify the destination before "
-                        "trusting or retrying it"
-                    )[:400]
-                    refusal = "publication without evidence: recorded as publish_unknown"
+                    if platform in {"dzen", "vk"}:
+                        row.publish_error = (
+                            f"{platform} returned ok without a verified public material URL "
+                            "(a remote ID or journal status alone is not enough); verify the "
+                            "destination before trusting or retrying it"
+                        )[:400]
+                        refusal = (
+                            "publication without a verifiable material URL: "
+                            "recorded as publish_unknown"
+                        )
+                    elif platform == "telegram" and message_id is not None:
+                        row.publish_error = (
+                            "telegram returned message_id but no verified public permalink; "
+                            "the send may have succeeded, so verify Telegram before retrying"
+                        )[:400]
+                        refusal = (
+                            "Telegram message has no verified permalink: "
+                            "recorded as publish_unknown"
+                        )
+                    else:
+                        row.publish_error = (
+                            f"{platform} returned ok with no remote identifier of any kind "
+                            "(no message id, no non-placeholder remote id, no journalled "
+                            f"`posted` row){unmeasurable}; verify the destination before "
+                            "trusting or retrying it"
+                        )[:400]
+                        refusal = "publication without evidence: recorded as publish_unknown"
                     break
                 row.status = canonical_post_status(STATUS_PUBLISHED)
                 row.published_at = datetime.now(UTC)
+                if platform == "telegram" and telegram_receipt is not None:
+                    _journal_telegram_receipt(session, public_id, telegram_receipt)
                 if message_id is not None:
                     # Not `row.tg_message_id = message_id`. For Dzen and VK the
                     # normalized id is `None` by design — they hand their
@@ -1931,9 +2272,8 @@ async def _publish_one(
                     row.tg_message_id = message_id
                 row.publish_heartbeat_at = None
                 if platform == "telegram":
-                    # Named by the chat guard before the post was claimed: an
-                    # unknown chat can no longer be written as `-1`.
-                    row.tg_chat_id = real_tg_chat_id(target)
+                    # Only the confirmed Bot API destination is stored as observed.
+                    row.tg_chat_id = telegram_receipt.chat_id if telegram_receipt else None
                 row.publish_error = None
                 break
             except _OpErr as exc:

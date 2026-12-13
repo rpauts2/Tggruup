@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import time
+from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -81,6 +83,104 @@ def test_read_only_closes_the_underlying_client():
 
     asyncio.run(go())
     assert "disconnect" in fake.calls
+
+
+def _use_fake_read_only_connect(monkeypatch, client):
+    from tgfarm import tguser
+    from tgfarm.tguser import ReadOnlyClient
+
+    async def connect(read_only=True):
+        return ReadOnlyClient(client)
+
+    monkeypatch.setattr(tguser, "connect", connect)
+
+
+def test_list_chats_awaits_connect_and_keeps_the_read_only_context(monkeypatch):
+    from telethon.tl import types as tl
+
+    from tgfarm import tguser
+
+    class FakeChannel:
+        id = 42
+        title = "Research Channel"
+        username = "research_channel"
+        linked_chat_id = None
+        participants_count = 700
+        verified = True
+
+    monkeypatch.setattr(tl, "Channel", FakeChannel)
+    channel = FakeChannel()
+
+    class Client(_FakeClient):
+        async def iter_dialogs(self, limit):
+            self.calls.append(f"iter_dialogs:{limit}")
+            yield SimpleNamespace(entity=channel, date=datetime(2026, 12, 12, tzinfo=UTC))
+
+    client = Client()
+    _use_fake_read_only_connect(monkeypatch, client)
+
+    chats = asyncio.run(tguser.list_chats(limit=25))
+
+    assert len(chats) == 1
+    assert (chats[0].id, chats[0].title, chats[0].username) == (
+        42,
+        "Research Channel",
+        "research_channel",
+    )
+    assert "iter_dialogs:25" in client.calls
+    assert "disconnect" in client.calls
+
+
+def test_fetch_messages_awaits_connect_and_returns_the_read_only_posts(monkeypatch):
+    from tgfarm import tguser
+
+    entity = SimpleNamespace(id=42)
+    message = SimpleNamespace(
+        id=9, message="A short source post", entities=None, views=7, forwards=2,
+        reactions=None, media=None, date=datetime(2026, 12, 12, tzinfo=UTC),
+    )
+
+    class Client(_FakeClient):
+        async def get_entity(self, chat):
+            self.calls.append(f"get_entity:{chat}")
+            return entity
+
+        async def iter_messages(self, requested_entity, *, limit):
+            assert requested_entity is entity
+            self.calls.append(f"iter_messages:{limit}")
+            yield message
+
+    client = Client()
+    _use_fake_read_only_connect(monkeypatch, client)
+
+    posts = asyncio.run(tguser.fetch_messages(42, limit=3))
+
+    assert len(posts) == 1
+    assert (posts[0].id, posts[0].text, posts[0].views) == (9, "A short source post", 7)
+    assert "iter_messages:3" in client.calls
+    assert "disconnect" in client.calls
+
+
+def test_account_info_awaits_connect_and_reads_the_authorized_identity(monkeypatch):
+    from tgfarm import tguser
+
+    class Client(_FakeClient):
+        async def get_me(self):
+            return SimpleNamespace(
+                id=123, username="farm_reader", first_name="Farm",
+                last_name="Reader", phone="+10000000000",
+            )
+
+    client = Client()
+    _use_fake_read_only_connect(monkeypatch, client)
+
+    info = asyncio.run(tguser.account_info())
+
+    assert info == {
+        "id": 123, "username": "farm_reader", "first_name": "Farm",
+        "last_name": "Reader", "phone": "+10000000000",
+    }
+    assert "disconnect" in client.calls
 
 
 def test_session_lives_outside_the_repository():

@@ -156,8 +156,14 @@ def test_endpoint_carries_the_publication_block_at_report_level(client):
         assert key in publication, f"панели нужен ключ publication.{key}"
     assert isinstance(publication["publish_unknown"], int)
     assert publication["rules"], "правила доказательства обязаны приходить с отчётом"
-    assert "posts.tg_message_id" in publication["rules"].values()
-    assert "crosspost_logs.status = 'posted'" in publication["rules"].values()
+    assert any(
+        "posts.tg_message_id" in rule
+        for rule in publication["rules"].values()
+    )
+    assert (
+        "crosspost_logs.status = 'posted' and verified material URL"
+        in publication["rules"].values()
+    )
     # Report-wide numbers stay out of the per-format blocks: a per-format copy of a
     # report property would read as a count belonging to that format.
     assert "rules" not in str(body["measurement"]), "правила — только на уровне отчёта"

@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from datetime import UTC, datetime
+from types import SimpleNamespace
 
 from sqlalchemy import delete, select
 
@@ -129,6 +130,10 @@ def test_a_channel_without_a_chat_id_yields_nothing_to_fetch(monkeypatch):
     try:
         report = asyncio.run(tg_sync.collect_post_stats())
         assert report["posts"] == 0
+        assert report["ok"] is False
+        assert report["coverage"] == "partial"
+        assert report["requested"] == 0
+        assert report["missing_count"] == 1
         asked = [pair for call in calls for pair in call]
         assert all(message_id != 123456 for _chat, message_id in asked), (
             "без tg_chat_id ни на канале, ни на публикации спрашивать нечего"
@@ -136,3 +141,110 @@ def test_a_channel_without_a_chat_id_yields_nothing_to_fetch(monkeypatch):
         assert report["reason"], "ноль обязан называть, почему собирать было нечего"
     finally:
         _drop(channel_id, post_id)
+
+
+class _MessageClient:
+    """Telegram read fake: an old requested post is outside recent history."""
+
+    def __init__(self):
+        self.lookups = []
+        self.old_post = SimpleNamespace(
+            id=1, views=611, forwards=3, reactions=SimpleNamespace(
+                results=[SimpleNamespace(count=5), SimpleNamespace(count=7)]
+            ), media=None,
+        )
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_exc):
+        return False
+
+    async def get_entity(self, chat_id):
+        return chat_id
+
+    async def get_messages(self, entity, *, ids):
+        self.lookups.append((entity, list(ids)))
+        return [self.old_post if message_id == 1 else None for message_id in ids]
+
+    async def iter_messages(self, entity, *, limit):
+        for message_id in range(500, 500 - limit, -1):
+            yield SimpleNamespace(id=message_id)
+
+
+def test_fetch_post_stats_reads_old_requested_ids_and_omits_a_deleted_message(monkeypatch):
+    client = _MessageClient()
+
+    async def connect():
+        return client
+
+    monkeypatch.setattr(tguser, "connect", connect)
+
+    stats = asyncio.run(tguser.fetch_post_stats([(-100123456789, 1), (-100123456789, 2)]))
+
+    assert stats == {
+        (-100123456789, 1): {
+            "views": 611, "forwards": 3, "reactions": 12, "has_media": False,
+        }
+    }
+    assert client.lookups == [(-100123456789, [1, 2])]
+
+
+def test_collection_reports_missing_requested_posts_without_inventing_snapshots(monkeypatch):
+    channel_id, post_id, _message_id = _seed_channel_and_post()
+
+    async def fetch(pairs):
+        return {}
+
+    monkeypatch.setattr(tguser, "fetch_post_stats", fetch)
+    try:
+        report = asyncio.run(tg_sync.collect_post_stats())
+
+        assert report["ok"] is False
+        assert report["coverage"] == "partial"
+        assert report["requested"] >= 1
+        assert report["missing_count"] == report["requested"]
+        assert report["visible"] == 0
+        assert _rows_for(post_id) == []
+    finally:
+        _drop(channel_id, post_id)
+
+
+def test_collection_reports_complete_coverage_when_every_requested_post_is_visible(monkeypatch):
+    channel_id, post_id, _message_id = _seed_channel_and_post()
+    _stub_fetch(monkeypatch, views=611, reactions=12, forwards=3)
+    try:
+        report = asyncio.run(tg_sync.collect_post_stats())
+
+        assert report["ok"] is True
+        assert report["coverage"] == "complete"
+        assert report["missing_count"] == 0
+        assert report["visible"] == report["requested"]
+    finally:
+        _drop(channel_id, post_id)
+
+
+def test_partial_collection_saves_only_visible_posts_and_names_the_missing_count(monkeypatch):
+    channel_id, post_id, message_id = _seed_channel_and_post()
+    other_channel_id, other_post_id, _other_message_id = _seed_channel_and_post()
+
+    async def fetch(pairs):
+        return {
+            pair: {"views": 611, "reactions": 12, "forwards": 3}
+            for pair in pairs if pair[1] != message_id
+        }
+
+    monkeypatch.setattr(tguser, "fetch_post_stats", fetch)
+    try:
+        report = asyncio.run(tg_sync.collect_post_stats())
+
+        assert report["ok"] is False
+        assert report["coverage"] == "partial"
+        assert report["missing_count"] == 1
+        assert report["visible"] == report["requested"] - 1
+        assert report["reason"]
+        assert _rows_for(post_id) == []
+        assert len(_rows_for(other_post_id)) == 1
+    finally:
+        _drop(channel_id, post_id)
+        _drop(other_channel_id, other_post_id)

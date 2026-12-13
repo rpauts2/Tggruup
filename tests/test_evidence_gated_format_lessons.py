@@ -141,9 +141,9 @@ def _publish(
 ) -> None:
     """One published, measured post and the proof (or the lack of it) behind it.
 
-    `tg_message_id` is telegram's proof, `journal` the dzen/vk one
-    (`posted` carries a remote id, `posted_without_id` is the live dzen shape —
-    27 of its 35 journalled rows — and `dry_run` proves nothing).
+    Telegram needs a message ID plus its matching `t.me` permalink. VK/Dzen need
+    a valid material URL; a `posted` journal label or opaque remote ID is not
+    enough.
     """
     public_id = f"egl_{uuid4().hex[:10]}"
     platform = _platform_of(channel_id)
@@ -170,16 +170,29 @@ def _publish(
                     collected_at=NOW - timedelta(days=collected_days_ago),
                 )
             )
-        if journal:
-            status, has_ref = {"posted": ("posted", True), "posted_without_id": ("posted", False),
-                               "dry_run": ("dry_run", False)}[journal]
+        if journal or (platform == "telegram" and tg_message_id is not None):
+            status, has_ref, has_url = {
+                "posted": ("posted", True, True),
+                "posted_without_id": ("posted", False, True),
+                "dry_run": ("dry_run", False, False),
+            }.get(journal, ("posted", False, True))
+            if platform == "telegram":
+                has_url = tg_message_id is not None
+            if platform == "telegram" and has_url:
+                material_url = f"https://t.me/NewsChannel/{tg_message_id}"
+            elif platform == "dzen" and has_url:
+                material_url = f"https://dzen.ru/a/au{uuid4().hex[:10]}"
+            elif platform == "vk" and has_url:
+                material_url = f"https://vk.com/wall-123_{post.id}"
+            else:
+                material_url = None
             session.add(
                 CrosspostLog(
                     post_public_id=public_id,
                     platform=platform,
                     status=status,
                     remote_id=f"remote-{uuid4().hex[:6]}" if has_ref else None,
-                    url=f"https://example.invalid/{uuid4().hex[:6]}" if has_ref else None,
+                    url=material_url,
                     created_at=NOW,
                 )
             )
@@ -463,7 +476,7 @@ def test_a_partly_provable_lesson_is_refused_when_the_provable_part_is_empty():
         # provable half below the threshold, phantom half above it: both say no
         ("telegram", 2, 6, False),
         ("dzen", 3, 2, True),
-        # a `posted` journal row without a remote id is still proof (live dzen shape)
+        # a valid material URL proves the post even without a remote identifier
         ("dzen", 3, 0, True),
         # no rule for this platform: nothing is disproved, so nothing is vetoed
         ("max", 3, 0, True),
@@ -486,7 +499,7 @@ def test_planner_history_and_the_lesson_path_answer_the_same_yes_or_no(
     the only thing deciding.
     """
     if platform == "dzen" and evidenced and unevidenced == 0:
-        # the no-remote-id journal shape needs its own seeding pass
+    # Use a valid Dzen URL without a remote ID to pin the proof contract.
         channel = _channel(platform)
         for _ in range(evidenced):
             _publish(channel, "stat", engagement=15, journal="posted_without_id")

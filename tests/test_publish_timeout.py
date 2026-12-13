@@ -108,11 +108,14 @@ async def test_hung_publisher_does_not_stop_the_batch(monkeypatch):
     ours = [hung_public, ok_public]
     calls: list[str] = []
 
-    async def fake_send(_target, text, _media):
+    async def fake_send(target, text, _media):
         calls.append(text)
         if "HUNG" in text:
             await asyncio.sleep(60)
-        return 1001
+        return SimpleNamespace(
+            message_id=1001,
+            chat=SimpleNamespace(id=target, type="channel", username="deadline_channel"),
+        )
 
     monkeypatch.setattr(platforms, "is_platform_enabled", lambda _platform: True)
     monkeypatch.setattr(s7_publish, "get_settings", lambda: _settings())
@@ -173,6 +176,29 @@ async def test_deadline_is_enforced_when_adapter_swallows_cancellation(monkeypat
         )
     assert "exceeded" in str(caught.value)
     await asyncio.sleep(1.0)  # let the abandoned task drain inside this loop
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unwind", ["success", "error"])
+async def test_deadline_stays_unknown_when_adapter_returns_or_raises_while_unwinding(unwind):
+    from tgfarm import s7_publish
+
+    async def suppress_cancellation():
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError as exc:
+            if unwind == "error":
+                raise RuntimeError("late adapter error") from exc
+            return {"message_id": 4242, "url": "https://dzen.ru/a/auLate"}
+
+    with pytest.raises(s7_publish.PublishTimeout, match="outcome is unknown"):
+        await s7_publish._await_publish(
+            suppress_cancellation(),
+            timeout_s=0.01,
+            platform="dzen",
+            post_id=43,
+            cancel_grace_s=0.2,
+        )
 
 
 @pytest.mark.asyncio

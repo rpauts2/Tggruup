@@ -483,7 +483,11 @@ async def collect_post_stats(limit: int = 500) -> dict:
     if not pairs:
         if rows:
             return {
-                "ok": True,
+                "ok": False,
+                "coverage": "partial",
+                "visible": 0,
+                "requested": 0,
+                "missing_count": len(rows),
                 "posts": 0,
                 "askable": 0,
                 "published_with_message_id": len(rows),
@@ -496,6 +500,10 @@ async def collect_post_stats(limit: int = 500) -> dict:
             }
         return {
             "ok": True,
+            "coverage": "complete",
+            "visible": 0,
+            "requested": 0,
+            "missing_count": 0,
             "posts": 0,
             "askable": 0,
             "published_with_message_id": 0,
@@ -503,8 +511,26 @@ async def collect_post_stats(limit: int = 500) -> dict:
         }
 
     stats = await fetch_post_stats(pairs)
-    if not stats:
-        return {"ok": True, "posts": 0, "reason": "telegram returned nothing visible"}
+    # A successful read is not necessarily a complete one: a deleted post or
+    # an inaccessible chat has no snapshot. Count only requested identities,
+    # keeping those absences visible without manufacturing zero-valued metrics.
+    visible = sum(pair in stats for pair in pairs)
+    missing_count = unknown_chat + len(pairs) - visible
+    coverage = {
+        "ok": missing_count == 0,
+        "coverage": "partial" if missing_count else "complete",
+        "visible": visible,
+        "requested": len(pairs),
+        "missing_count": missing_count,
+    }
+    if unknown_chat:
+        coverage["without_real_chat_id"] = unknown_chat
+    if missing_count:
+        coverage["reason"] = (
+            f"{missing_count} of {len(pairs) + unknown_chat} published posts were not measurable"
+        )
+    if not visible:
+        return {**coverage, "posts": 0}
 
     now = datetime.now(UTC)
     today = now.date().isoformat()
@@ -531,12 +557,10 @@ async def collect_post_stats(limit: int = 500) -> dict:
             existing.comments = 0
             written += 1
 
-    log.info("collected live stats for %d posts (%d/%d visible)", written, len(stats), len(pairs))
+    log.info("collected live stats for %d posts (%d/%d visible)", written, visible, len(pairs))
     return {
-        "ok": True,
+        **coverage,
         "posts": written,
-        "visible": len(stats),
-        "requested": len(pairs),
         "day": today,
     }
 

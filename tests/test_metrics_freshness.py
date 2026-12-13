@@ -16,7 +16,7 @@ import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from tgfarm.db.models import Base, Channel, Post, PostStat
+from tgfarm.db.models import Base, Channel, CrosspostLog, Post, PostStat
 from tgfarm.platforms import CATALOG
 from tgfarm.s8_analytics import freshness
 
@@ -77,6 +77,11 @@ def _seed(
         )
         session.add(post)
         session.flush()
+        if platform == "dzen" and post_status == "published":
+            session.add(CrosspostLog(
+                post_public_id=public_id, platform="dzen", status="posted",
+                url=f"https://dzen.ru/a/au{suffix}", created_at=collected_at,
+            ))
         if views is not None:
             session.add(PostStat(post_id=post.id, views=views, collected_at=collected_at))
         session.commit()

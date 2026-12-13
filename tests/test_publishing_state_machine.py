@@ -231,6 +231,7 @@ def _seed_post(
     attempts: int = 0,
     created_at: datetime = ANCIENT,
     journal_posted: bool = False,
+    journal_url: str | None = None,
 ) -> tuple[int, str]:
     channel_id = _seed_channel(platform)
     public_id = f"sm{_slug()}"
@@ -265,7 +266,7 @@ def _seed_post(
                     platform=platform,
                     status="posted",
                     remote_id=None,
-                    url=None,
+                    url=journal_url,
                 )
             )
     _seeded_public_ids.append(public_id)
@@ -412,7 +413,10 @@ def _drive_publish(
         calls.append("telegram")
         observed()
         if transition in ("success", "hijacked_success"):
-            return 777
+            return SimpleNamespace(
+                message_id=777,
+                chat=SimpleNamespace(id=REAL_TG_CHAT, type="supergroup", username=None),
+            )
         if transition == "success_without_evidence":
             # The shape the 15 fabricated rows came back from: `ok`, and nothing
             # on the far end to point at.
@@ -430,12 +434,19 @@ def _drive_publish(
     async def dzen_publish(post_id_arg, _text, _cover=None, **_kw):
         calls.append("dzen")
         observed()
-        return {"ok": True, "message_id": None, "remote_id": f"dzen-{post_id_arg}"}
+        remote_id = f"au{post_id_arg:08d}"
+        return {
+            "ok": True, "message_id": None, "remote_id": remote_id,
+            "url": f"https://dzen.ru/a/{remote_id}",
+        }
 
     async def vk_publish(post_id_arg, _text):
         calls.append("vk")
         observed()
-        return {"ok": True, "message_id": None, "remote_id": f"vk-{post_id_arg}"}
+        return {
+            "ok": True, "message_id": None, "remote_id": str(post_id_arg),
+            "url": f"https://vk.com/wall-123_{post_id_arg}",
+        }
 
     if platform == "telegram":
         monkeypatch.setattr(s7_publish, "PUBLISHER", SimpleNamespace(send=telegram_send))
@@ -702,7 +713,8 @@ def test_publish_unknown_is_not_silently_promoted_by_the_stuck_detector_race(
     assert _status(subject_id) == STATUS_PUBLISH_UNKNOWN
     after = _read(subject_id)
     assert after["published_at"] is None, "a promotion to published leaves a stamp behind"
-    assert after["tg_message_id"] is None, after
+    assert after["tg_message_id"] == 777, after
+    # The state remains parked; the observed remote id is retained for reconciliation.
     # The refusal travels in the return value and the log, not in the row: a worker
     # that lost the race has no right to annotate the verdict it did not reach, and
     # `_requeue_stuck` already wrote the reason this row is waiting for a human.
@@ -770,11 +782,12 @@ def test_published_requires_something_the_destination_can_point_at(monkeypatch):
     assert result["ok"] is False, result
     assert _status(post_id) == STATUS_PUBLISH_UNKNOWN, _read(post_id)
 
-    # 3. A journalled `posted` row with no id at all still publishes. Dzen hands
-    # its identifier to `crosspost_logs` and never to the post row, and 29 of the
-    # 37 live Dzen publications have exactly that single witness.
+    # 3. Dzen publication evidence is its public article URL in the journal.
     post_id, _public = _seed_post(
-        STATUS_SCHEDULED, platform="dzen", journal_posted=True
+        STATUS_SCHEDULED,
+        platform="dzen",
+        journal_posted=True,
+        journal_url="https://dzen.ru/a/auMeasuredArticle",
     )
     result = _drive_publish(monkeypatch, post_id, "success", platform="dzen", media="cover.jpg")
     assert result["ok"] is True, result
@@ -789,6 +802,126 @@ def test_published_requires_something_the_destination_can_point_at(monkeypatch):
     after = _read(post_id)
     assert after["status"] == STATUS_PUBLISHED, after
     assert after["tg_message_id"] == 777, "the id the sender reported is the evidence"
+
+
+@pytest.mark.parametrize("platform", ("dzen", "vk"))
+@pytest.mark.parametrize("witness", (
+    "posted_without_url", "remote_id_only", "public_url", "journal_public_url",
+))
+def test_primary_material_needs_a_public_url_before_it_is_published(monkeypatch, platform, witness):
+    from tgfarm import s7_publish
+
+    url = (
+        "https://dzen.ru/a/auConfirmedArticle"
+        if platform == "dzen"
+        else "https://vk.com/wall-123_456"
+    )
+    post_id, _public_id = _seed_post(
+        STATUS_SCHEDULED,
+        platform=platform,
+        journal_posted=witness in ("posted_without_url", "journal_public_url"),
+        journal_url=url if witness == "journal_public_url" else None,
+    )
+    _world(monkeypatch)
+    sent = []
+    async def publish(*_args, **_kwargs):
+        sent.append(platform)
+        return {
+            "ok": True,
+            "message_id": None,
+            "remote_id": "unattributed-id" if witness == "remote_id_only" else None,
+            "url": url if witness == "public_url" else None,
+        }
+
+    monkeypatch.setattr(s7_publish, f"_publish_{platform}", publish)
+    monkeypatch.setattr(s7_publish, "_publish_heartbeat_loop", _noop_heartbeat)
+    result = asyncio.run(
+        s7_publish._publish_one(post_id, platform, "Material body.", "cover.jpg", platform)
+    )
+
+    after = _read(post_id)
+    if witness in ("public_url", "journal_public_url"):
+        assert result["ok"] is True, result
+        assert after["status"] == STATUS_PUBLISHED, after
+        assert after["published_at"] is not None, after
+    else:
+        assert result["ok"] is False, result
+        assert result["outcome_unknown"] is True, result
+        assert after["status"] == STATUS_PUBLISH_UNKNOWN, after
+        assert after["published_at"] is None, after
+        # It remains parked when a caller offers it again: no second send.
+        again = asyncio.run(
+            s7_publish._publish_one(post_id, platform, "Material body.", "cover.jpg", platform)
+        )
+        assert again["skipped"] is True, again
+    assert sent == [platform], sent
+
+
+@pytest.mark.parametrize("platform,url", (
+    ("dzen", "https://dzen.ru/profile/editor/create"),
+    ("dzen", "https://dzen.ru/profile/a/abcdef"),
+    ("dzen", "https://dzen.ru/media/creator/story/extra"),
+    ("dzen", "https://dzen.ru/b/abcdef/extra"),
+    ("dzen", "https://elsewhere.example/a/auConfirmedArticle"),
+    ("dzen", "https://dzen.ru@elsewhere.example/a/auConfirmedArticle"),
+    ("vk", "https://vk.com/feed"),
+    ("vk", "https://elsewhere.example/wall-123_456"),
+    ("vk", "https://vk.com/wall-123_0"),
+))
+def test_a_url_that_does_not_name_a_material_is_not_publication_evidence(monkeypatch, platform, url):
+    from tgfarm import s7_publish
+
+    post_id, public_id = _seed_post(STATUS_SCHEDULED, platform=platform)
+    _world(monkeypatch)
+    with session_scope() as session:
+        session.add(CrosspostLog(
+            post_public_id=public_id, platform=platform, status="posted",
+            remote_id="looks-like-an-id", url=url,
+        ))
+
+    async def publish(*_args, **_kwargs):
+        return {"ok": True, "message_id": None, "url": url}
+
+    monkeypatch.setattr(s7_publish, f"_publish_{platform}", publish)
+    monkeypatch.setattr(s7_publish, "_publish_heartbeat_loop", _noop_heartbeat)
+    result = asyncio.run(
+        s7_publish._publish_one(post_id, platform, "Material body.", "cover.jpg", platform)
+    )
+    assert result["ok"] is False, result
+    assert result["outcome_unknown"] is True, result
+    assert _status(post_id) == STATUS_PUBLISH_UNKNOWN, _read(post_id)
+
+
+@pytest.mark.parametrize("platform", ("dzen", "vk"))
+def test_primary_wrappers_keep_the_verified_material_url(monkeypatch, platform):
+    from tgfarm import s7_publish
+    from tgfarm.s9_growth import adapters
+
+    post_id, _public_id = _seed_post(STATUS_SCHEDULED, platform=platform)
+    _world(monkeypatch)
+    if platform == "dzen":
+        from tgfarm import dzen_web
+
+        async def publish(*_args, **_kwargs):
+            return dzen_web.DzenPublishResult(
+                status="posted", remote_id="auConfirmedArticle", url=None,
+            )
+
+        monkeypatch.setattr(dzen_web.DzenWebPublisher, "publish", publish)
+        monkeypatch.setattr(s7_publish, "_vk_has_own_channel", lambda: True)
+        outcome = asyncio.run(s7_publish._publish_dzen(post_id, "Material body.", "cover.jpg"))
+        expected = "https://dzen.ru/a/auConfirmedArticle"
+    else:
+        expected = "https://vk.com/wall-123_456"
+
+        async def publish(*_args, **_kwargs):
+            return CrosspostResult(platform="vk", status="posted", remote_id="456", url=expected)
+
+        monkeypatch.setattr(adapters.VkAdapter, "configured", lambda _self: True)
+        monkeypatch.setattr(adapters.VkAdapter, "publish", publish)
+        monkeypatch.setattr(s7_publish, "_primary_vk_image", lambda _post_id: None)
+        outcome = asyncio.run(s7_publish._publish_vk(post_id, "Material body."))
+    assert outcome.get("url") == expected, outcome
 
 
 def test_the_tick_does_not_count_a_refused_outcome_as_a_publication(monkeypatch):
@@ -816,7 +949,10 @@ def test_the_tick_does_not_count_a_refused_outcome_as_a_publication(monkeypatch)
 
     async def _send_that_loses_its_row(_chat_id, _text, _media=None):
         _flip(hijacked, STATUS_PUBLISH_UNKNOWN)
-        return 888
+        return SimpleNamespace(
+            message_id=888,
+            chat=SimpleNamespace(id=REAL_TG_CHAT, type="supergroup", username=None),
+        )
 
     monkeypatch.setattr(s7_publish, "PUBLISHER", SimpleNamespace(send=_send_that_loses_its_row))
     report = asyncio.run(s7_publish._publish_due_once(limit=10))

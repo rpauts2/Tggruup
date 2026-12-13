@@ -288,6 +288,8 @@ def parse_rows(
     collector that reads nothing is distinguishable from one that reads nothing
     useful.
     """
+    from tgfarm.dzen_web import _verified_publication_ref, canonical_publication_url
+
     columns = map_columns(headers)
     title_index = _title_column(headers)
     usable = {role: index for role, index in columns.items() if index >= 0}
@@ -298,6 +300,10 @@ def parse_rows(
     for row in rows:
         href = str(row.get("href") or "").strip()
         remote_id = publication_id(href)
+        verified_ref = _verified_publication_ref(href)
+        material_url = (
+            canonical_publication_url(verified_ref) if verified_ref else href.split("?", 1)[0]
+        )
         if not href or not remote_id:
             dropped.append({"reason": "no_publication_link", "href": href[:120]})
             continue
@@ -322,7 +328,7 @@ def parse_rows(
             values = {role: _to_int(_cell(cells, index)) for role, index in in_range.items()}
             out.append(
                 DzenPublicationMetrics(
-                    url=href.split("?", 1)[0],
+                    url=material_url,
                     remote_id=remote_id,
                     title=_row_title(cells, row, title_index),
                     impressions=values.get("impressions", 0),
@@ -348,7 +354,7 @@ def parse_rows(
         seen.add(remote_id)
         out.append(
             DzenPublicationMetrics(
-                url=href.split("?", 1)[0],
+                url=material_url,
                 remote_id=remote_id,
                 title=_row_title(cells, row, title_index),
                 impressions=_to_int(_cell(cells, POSITIONAL_COLUMNS["impressions"])),
@@ -663,16 +669,11 @@ def _dry_run_only_public_ids(session) -> set[str]:
 
 
 def _headline_index(session) -> dict[str, list[str]]:
-    """Normalised headline -> farm post ids that could be this article.
+    """Index headlines only for published Dzen posts with verified material URLs.
 
-    Two sources are indexed, because a post can be published with no journal row
-    and an article nobody can point at is an article nobody can measure. The
-    second source is narrowed by ``_dry_run_only_public_ids``: on the production
-    copy every published Dzen post that lacked a ``posted`` row turned out to have
-    a ``dry_run`` one instead, so what was left in the index are the genuine
-    bookkeeping accidents rather than the publications that never happened. The
-    uniqueness rule below still gates every attribution, so widening the index
-    cannot invent a match.
+    A raw posted label and a channel status without a material URL do not prove
+    that an article exists, so neither may become a candidate for title-based
+    analytics attribution. Operational journal readers keep their raw statuses.
     """
     by_title: dict[str, list[str]] = {}
 
@@ -683,30 +684,22 @@ def _headline_index(session) -> dict[str, list[str]]:
             if public_id not in ids:
                 ids.append(public_id)
 
-    never_sent = _dry_run_only_public_ids(session)
-    for row in session.execute(
-        select(CrosspostLog).where(
-            CrosspostLog.platform == "dzen", CrosspostLog.status == "posted"
-        )
-    ).scalars():
-        if not row.post_public_id:
-            continue
-        hook = session.execute(
-            select(PostRow.hook).where(PostRow.public_id == row.post_public_id)
-        ).scalar_one_or_none()
-        add(row.post_public_id, hook)
+    from tgfarm.s8_analytics.formats import _verified_material_url
 
-    for public_id, hook in session.execute(
-        select(PostRow.public_id, PostRow.hook)
-        .join(ChannelRow, ChannelRow.id == PostRow.channel_id)
+    candidates = session.execute(
+        select(CrosspostLog.post_public_id, CrosspostLog.url, PostRow.hook)
+        .join(PostRow, PostRow.public_id == CrosspostLog.post_public_id)
         .where(
-            ChannelRow.platform == "dzen",
+            CrosspostLog.platform == "dzen",
+            CrosspostLog.status == "posted",
+            CrosspostLog.post_public_id.isnot(None),
+            CrosspostLog.url.isnot(None),
             PostRow.status == "published",
         )
-    ).all():
-        if public_id in never_sent:
-            continue
-        add(public_id, hook)
+    ).all()
+    for public_id, url, hook in candidates:
+        if _verified_material_url("dzen", url) is not None:
+            add(public_id, hook)
 
     return by_title
 
@@ -724,6 +717,8 @@ def _journal_id_index(session) -> tuple[dict[str, str], dict[str, str]]:
     """
     by_remote: dict[str, str] = {}
     by_url: dict[str, str] = {}
+    from tgfarm.s8_analytics.formats import _verified_material_url
+
     for row in session.execute(
         select(CrosspostLog)
         .where(CrosspostLog.platform == "dzen", CrosspostLog.status != "dry_run")
@@ -731,13 +726,15 @@ def _journal_id_index(session) -> tuple[dict[str, str], dict[str, str]]:
     ).scalars():
         if not row.post_public_id:
             continue
-        if row.url:
-            by_url[_normalise_url(row.url)] = row.post_public_id
-            from_url = publication_id(row.url) or _remote_from_url(row.url)
-            if from_url:
-                by_remote[from_url] = row.post_public_id
+        verified_url = _verified_material_url("dzen", row.url)
+        if verified_url is None:
+            continue
+        by_url[_normalise_url(verified_url)] = row.post_public_id
+        from_url = _remote_from_url(verified_url)
+        if from_url:
+            by_remote[from_url] = row.post_public_id
         ref = str(row.remote_id or "").strip()
-        if ref and not ref.startswith("dry"):
+        if ref and ref == from_url:
             by_remote[ref] = row.post_public_id
     return by_remote, by_url
 
@@ -753,7 +750,9 @@ def _remember_remote_id(session, public_id: str, remote_key: str, url: str | Non
     """
     if not remote_key:
         return False
-    row = session.execute(
+    from tgfarm.s8_analytics.formats import _verified_material_url
+
+    rows = session.execute(
         select(CrosspostLog)
         .where(
             CrosspostLog.post_public_id == public_id,
@@ -762,18 +761,23 @@ def _remember_remote_id(session, public_id: str, remote_key: str, url: str | Non
             or_(CrosspostLog.remote_id.is_(None), CrosspostLog.remote_id == ""),
         )
         .order_by(desc(CrosspostLog.id))
-        .limit(1)
-    ).scalar_one_or_none()
-    if row is None:
-        return False
-    row.remote_id = remote_key
-    if url and not row.url:
-        row.url = _normalise_url(str(url))
-    return True
+    ).scalars().all()
+    for row in rows:
+        if row.url:
+            existing_url = _verified_material_url("dzen", row.url)
+            if existing_url is None or _remote_from_url(existing_url) != remote_key:
+                continue
+        row.remote_id = remote_key
+        if url and not row.url:
+            row.url = _normalise_url(str(url))
+        return True
+    return False
 
 
 def record_publication_metrics(items: list[DzenPublicationMetrics]) -> dict[str, Any]:
     """Store changed snapshots for publications already logged as posted."""
+    from tgfarm.s8_analytics.formats import _verified_material_url
+
     saved = unchanged = 0
     by_id = by_url_hit = by_title_hit = ids_stored = 0
     unmatched: list[dict[str, str]] = []
@@ -782,12 +786,16 @@ def record_publication_metrics(items: list[DzenPublicationMetrics]) -> dict[str,
         by_title = _headline_index(session)
 
         for item in items:
-            remote_key = item.remote_id or _remote_from_url(item.url) or ""
+            verified_url = _verified_material_url("dzen", item.url)
+            if verified_url is None:
+                unmatched.append(_unmatched_sample(item, "unverified_material_url"))
+                continue
+            remote_key = _remote_from_url(verified_url) or ""
             public_id = by_remote.get(remote_key) if remote_key else None
             if public_id:
                 by_id += 1
             else:
-                public_id = by_url.get(_normalise_url(item.url))
+                public_id = by_url.get(_normalise_url(verified_url))
                 if public_id:
                     by_url_hit += 1
             if not public_id and item.title:
@@ -810,7 +818,7 @@ def record_publication_metrics(items: list[DzenPublicationMetrics]) -> dict[str,
                 continue
             # A title match is the last guess we are willing to make: the id we
             # just proved belongs here is stored so the next run matches exactly.
-            if remote_key and _remember_remote_id(session, public_id, remote_key, item.url):
+            if remote_key and _remember_remote_id(session, public_id, remote_key, verified_url):
                 ids_stored += 1
             post = session.execute(
                 select(PostRow).where(PostRow.public_id == public_id)

@@ -290,10 +290,10 @@ def _install_world(cell: Cell, monkeypatch) -> list[str]:
     not inferred — and a cell that reaches one fails whichever way it failed.
 
     The Dzen and VK fakes keep the shape of the code they replace: with the farm
-    not live they log a dry run and hand back `ok` with *no* id, because that is
-    exactly what `_publish_dzen` / `_publish_vk` do today. A guard built on fakes
-    that always succeed would rate the lying-predicate cells green and be worth
-    nothing.
+    not live they log a dry run and hand back `ok` with *no* public URL. In live
+    mode, each successful fake carries the canonical material URL the real wrapper
+    derives from the platform-confirmed article/wall identifiers. A guard built on
+    ID-only fakes would hide the missing-URL regression.
     """
     from tgfarm import s7_publish
 
@@ -302,19 +302,29 @@ def _install_world(cell: Cell, monkeypatch) -> list[str]:
 
     async def _telegram_send(chat_id, _text, _media=None):
         calls.append("telegram")
-        return 555
+        return SimpleNamespace(
+            message_id=555,
+            chat=SimpleNamespace(id=chat_id, type="supergroup", username=None),
+        )
 
     async def _dzen_publish(post_id, _text, _cover=None, **_kw):
         calls.append("dzen")
         if not settings.live:
             return {"ok": True, "message_id": None, "remote_id": f"dry-{post_id}"}
-        return {"ok": True, "message_id": "dzen-777", "remote_id": "dzen-777"}
+        remote_id = f"au{post_id:08d}"
+        return {
+            "ok": True, "message_id": None, "remote_id": remote_id,
+            "url": f"https://dzen.ru/a/{remote_id}",
+        }
 
     async def _vk_publish(post_id, _text):
         calls.append("vk")
         if not settings.live:
             return {"ok": True, "message_id": None, "remote_id": f"dry-vk-{post_id}"}
-        return {"ok": True, "message_id": "vk-888", "remote_id": "vk-post-888"}
+        return {
+            "ok": True, "message_id": None, "remote_id": str(post_id),
+            "url": f"https://vk.com/wall-123_{post_id}",
+        }
 
     monkeypatch.setattr(s7_publish, "get_settings", lambda: settings)
     monkeypatch.setattr(s7_publish, "PUBLISHER", SimpleNamespace(send=_telegram_send))
@@ -422,16 +432,9 @@ async def _run_publisher_cell(cell: Cell, monkeypatch) -> None:
             assert after.tg_chat_id == REAL_TG_CHAT, result
             assert after.tg_message_id == 555, result
         else:
-            # `posts.tg_message_id` is a *Telegram* message id. VK and Dzen hand
-            # their identifier to `remote_id` and to the crosspost journal, which
-            # `test_publishing_state_machine.py:783` already pins ("Dzen never had
-            # a Telegram id to write"). The blanket `tg_message_id is not None`
-            # this cell used to assert only passed because the fakes above return
-            # `"dzen-777"` / `"vk-888"` as `message_id` (lines 308/313) and SQLite
-            # wrote those strings into the INTEGER column verbatim — i.e. it
-            # demanded that a non-Telegram string count as a Telegram message id,
-            # which `s8_analytics.formats`/`coverage` then read as evidence for a
-            # post no collector can ask about.
+            # `posts.tg_message_id` is a *Telegram* message id. VK and Dzen prove
+            # success with their public material URL and keep any platform ID in
+            # their own outcome/journal; neither writes a Telegram message id here.
             assert after.tg_message_id is None, result
 
 
@@ -570,7 +573,10 @@ def test_a_real_send_still_writes_the_evidence_the_refusals_must_not(monkeypatch
 
     async def _send(chat_id, text, media=None):
         sent.append((chat_id, text, media))
-        return 4242
+        return SimpleNamespace(
+            message_id=4242,
+            chat=SimpleNamespace(id=chat_id, type="supergroup", username=None),
+        )
 
     monkeypatch.setattr(
         s7_publish,
@@ -596,14 +602,15 @@ def test_a_real_send_still_writes_the_evidence_the_refusals_must_not(monkeypatch
     assert after.tg_chat_id not in UNKNOWN_CHAT_PLACEHOLDERS
     assert after.publish_error is None
     assert after.publish_heartbeat_at is None
-    # Scoped by this cell's own unique public id, so it is a fact about this post
-    # and not a table-wide count: a real Telegram publication is not a dry run and
-    # must not leave the journal row that `distribution.py` reads as "not sent".
+    # A confirmed Telegram permalink is durable evidence for the maintenance sweep.
     with session_scope() as session:
         journal = session.scalars(
-            select(CrosspostLog.id).where(CrosspostLog.post_public_id == public_id)
+            select(CrosspostLog).where(CrosspostLog.post_public_id == public_id)
         ).all()
-    assert journal == [], f"an actual send must not be journalled as a dry run: {journal}"
+    assert len(journal) == 1, journal
+    assert journal[0].platform == "telegram" and journal[0].status == "posted", journal
+    assert journal[0].remote_id == "4242", journal
+    assert journal[0].url == "https://t.me/c/9876543210/4242", journal
 
 
 @pytest.mark.parametrize("platform", list(PRIMARY))

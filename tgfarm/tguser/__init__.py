@@ -294,7 +294,7 @@ async def logout() -> dict:
 
 async def list_chats(limit: int = 200) -> list[TgChat]:
     """Channels and groups the account can see, biggest first."""
-    async with connect() as client:
+    async with await connect() as client:
         from telethon.tl import types as tl
 
         chats: list[TgChat] = []
@@ -333,7 +333,7 @@ async def list_chats(limit: int = 200) -> list[TgChat]:
 
 async def fetch_messages(chat: int | str, limit: int = 20) -> list[TgMessage]:
     """Read recent messages from one chat. Used as an upstream content source."""
-    async with connect() as client:
+    async with await connect() as client:
         entity = await client.get_entity(chat)
         out: list[TgMessage] = []
         async for message in client.iter_messages(entity, limit=limit):
@@ -374,7 +374,7 @@ async def fetch_post_stats(pairs: list[tuple[int, int]]) -> dict[tuple[int, int]
     """
     if not pairs:
         return {}
-    async with connect() as client:
+    async with await connect() as client:
         stats: dict[tuple[int, int], dict] = {}
         by_chat: dict[int, list[int]] = {}
         for chat_id, message_id in pairs:
@@ -386,30 +386,33 @@ async def fetch_post_stats(pairs: list[tuple[int, int]]) -> dict[tuple[int, int]
             except Exception as exc:  # noqa: BLE001 - one bad chat must not stop the rest
                 log.info("cannot resolve chat %s: %s", chat_id, exc)
                 continue
-            wanted = set(message_ids)
             try:
-                async for message in client.iter_messages(entity, limit=200):
-                    if message.id not in wanted:
-                        continue
-                    reactions = 0
-                    if getattr(message, "reactions", None):
-                        reactions = sum(r.count for r in message.reactions.results)
-                    stats[(chat_id, message.id)] = {
-                        "views": int(getattr(message, "views", 0) or 0),
-                        "forwards": int(getattr(message, "forwards", 0) or 0),
-                        "reactions": int(reactions),
-                        "has_media": bool(getattr(message, "media", None)),
-                    }
-                    wanted.discard(message.id)
-                    if not wanted:
-                        break
+                # Look up the recorded ids, not the chat's latest page. A busy
+                # chat can push a still-relevant post beyond 200 messages.
+                # Batches bound each read; deleted/invisible ids return None.
+                wanted = list(dict.fromkeys(message_ids))
+                for start in range(0, len(wanted), 100):
+                    batch = wanted[start : start + 100]
+                    messages = await client.get_messages(entity, ids=batch)
+                    for message in messages:
+                        if message is None or message.id not in batch:
+                            continue
+                        reactions = 0
+                        if getattr(message, "reactions", None):
+                            reactions = sum(r.count for r in message.reactions.results)
+                        stats[(chat_id, message.id)] = {
+                            "views": int(getattr(message, "views", 0) or 0),
+                            "forwards": int(getattr(message, "forwards", 0) or 0),
+                            "reactions": int(reactions),
+                            "has_media": bool(getattr(message, "media", None)),
+                        }
             except Exception as exc:  # noqa: BLE001
                 log.info("stats fetch failed for %s: %s", chat_id, exc)
         return stats
 
 
 async def account_info() -> dict:
-    async with connect() as client:
+    async with await connect() as client:
         me = await client.get_me()
         return {
             "id": me.id,

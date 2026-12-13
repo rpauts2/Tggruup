@@ -58,7 +58,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import func, inspect, or_, select, union
+from sqlalchemy import func, inspect, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 
 from tgfarm import pipeline
@@ -71,6 +71,7 @@ from tgfarm.db.models import Post as PostRow
 from tgfarm.db.session import session_scope
 from tgfarm.platforms import CATALOG
 from tgfarm.s8_analytics.coverage import SCHEDULED_COLLECTORS, SESSION_GATED_COLLECTORS
+from tgfarm.s8_analytics.formats import _verified_material_url
 
 log = get_logger(__name__)
 
@@ -208,8 +209,12 @@ def _load_facts() -> tuple[dict[str, dict[str, Any]], int, int, int, str | None]
                 ).scalar_one()
                 or 0
             )
-            dzen_publications = int(
-                session.execute(_dzen_publications_query()).scalar_one() or 0
+            dzen_publications = len(
+                {
+                    str(public_id)
+                    for public_id, url in session.execute(_dzen_publications_query()).all()
+                    if _verified_material_url("dzen", url) is not None
+                }
             )
     except SQLAlchemyError as exc:
         detail = redact_sensitive_text(exc, limit=200)
@@ -228,27 +233,20 @@ def _load_facts() -> tuple[dict[str, dict[str, Any]], int, int, int, str | None]
 
 
 def _dzen_publications_query():
-    """Count distinct Dzen publications from both places that record them.
+    """Candidate Dzen receipts; the caller validates their material URLs.
 
-    A Dzen article can be a published post on a Dzen channel, a ``posted``
-    crosspost log row, or both; a union deduplicates the pair.
+    The post row and its journal receipt name the same publication, so a valid
+    journal URL is the evidence and the set of public IDs deduplicates both. A
+    channel status or a raw posted label without a usable URL is not a material
+    publication claim.
     """
-    published = (
-        select(PostRow.public_id.label("public_id"))
-        .join(ChannelRow, ChannelRow.id == PostRow.channel_id)
-        .where(
-            ChannelRow.platform == "dzen",
-            PostRow.status == "published",
-            PostRow.public_id != "",
-        )
-    )
-    posted = select(CrosspostLog.post_public_id.label("public_id")).where(
+    return select(CrosspostLog.post_public_id, CrosspostLog.url).where(
         CrosspostLog.platform == "dzen",
         CrosspostLog.status == "posted",
+        CrosspostLog.post_public_id.isnot(None),
         CrosspostLog.post_public_id != "",
+        CrosspostLog.url.isnot(None),
     )
-    combined = union(published, posted).subquery()
-    return select(func.count()).select_from(combined)
 
 
 def _classify(

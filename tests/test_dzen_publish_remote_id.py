@@ -26,6 +26,7 @@ from tgfarm.db.session import session_scope
 from tgfarm.dzen_web import (
     DzenPublishResult,
     DzenWebPublisher,
+    _verified_publication_ref,
     canonical_publication_url,
     pick_publication_ref,
     publication_ref,
@@ -92,7 +93,22 @@ def test_publication_ref_reads_every_shape_of_the_same_article():
     assert publication_ref("https://dzen.ru/a/auCMDks643SJZZBM") == "auCMDks643SJZZBM"
     assert publication_ref("/a/auCMDks643SJZZBM") == "auCMDks643SJZZBM"
     assert publication_ref("/media/farm/long-story-slug") == "long-story-slug"
-    assert publication_ref("https://dzen.ru/publisher/123/a/auCMDks643SJZZBM") == "auCMDks643SJZZBM"
+
+
+def test_verified_publication_ref_accepts_supported_article_and_media_paths():
+    assert _verified_publication_ref(f"https://dzen.ru/a/{OUR_REF}?share=1") == OUR_REF
+    assert _verified_publication_ref(f"/b/{OUR_REF}") == OUR_REF
+    assert _verified_publication_ref("/media/farm/long-story-slug") == "long-story-slug"
+
+
+def test_s7_evidence_accepts_a_dotted_dzen_publisher_path():
+    """The S7 URL gate must accept every material path accepted by Dzen itself."""
+    from tgfarm.s7_publish import _verified_material_url
+
+    url = "https://dzen.ru/media/farm.example/long-story-slug"
+
+    assert _verified_publication_ref(url) == "long-story-slug"
+    assert _verified_material_url("dzen", url) == "https://dzen.ru/a/long-story-slug"
 
 
 def test_publication_ref_refuses_a_link_that_is_not_an_article():
@@ -101,6 +117,21 @@ def test_publication_ref_refuses_a_link_that_is_not_an_article():
     assert publication_ref("https://dzen.ru/publisher/id/271828/stat-analytics") is None
     assert publication_ref("") is None
     assert publication_ref(None) is None
+
+
+@pytest.mark.parametrize(
+    "href",
+    [
+        "https://dzen.ru/profile/a/abcdef",
+        "https://dzen.ru/b/abcdef/extra",
+        "https://dzen.ru/media/farm/story/extra",
+        "https://other.example/a/abcdef",
+        "https://dzen.ru/publisher/123/a/auCMDks643SJZZBM",
+        f"http://dzen.ru/a/{OUR_REF}",
+    ],
+)
+def test_verified_publication_ref_rejects_nested_paths_and_other_hosts(href):
+    assert _verified_publication_ref(href) is None
 
 
 def test_remote_id_of_the_publisher_is_the_key_the_analytics_side_looks_up():
@@ -154,6 +185,10 @@ def test_pick_ref_accepts_the_only_link_on_the_page():
     assert pick_publication_ref([(f"/a/{OUR_REF}", "Что угодно")], "Заголовок без связи") == OUR_REF
 
 
+def test_pick_ref_rejects_a_nested_article_looking_href():
+    assert pick_publication_ref([("/profile/a/abcdef", TITLE)], TITLE) is None
+
+
 def test_pick_ref_breaks_a_repeated_headline_on_document_order():
     """The list is newest-first, so the first match is the article we just wrote."""
     candidates = [
@@ -189,6 +224,11 @@ def test_wait_published_reports_success_without_an_id_when_nothing_names_one():
     url = asyncio.run(_publisher()._wait_published(page, TITLE))  # noqa: SLF001
 
     assert url is None
+
+
+def test_wait_published_does_not_canonicalize_a_nested_article_looking_page_url():
+    page = _page("https://dzen.ru/profile/a/abcdef?state=published", [], confirm=1)
+    assert asyncio.run(_publisher()._wait_published(page, TITLE)) is None  # noqa: SLF001
 
 
 # ---------------------------------------------------------------- journal write
@@ -272,7 +312,7 @@ def test_publish_derives_the_identifier_from_a_url_the_publisher_left_unparsed(m
 
 
 def test_publish_without_an_identifier_still_journals_the_publication(monkeypatch):
-    """No id is a measurement problem, not a publication failure."""
+    """A UI confirmation without a verified material URL remains unknown."""
     public_id, post_id = _seed_channel()
 
     outcome = _publish(monkeypatch, DzenPublishResult(status="posted"), post_id)
@@ -280,8 +320,30 @@ def test_publish_without_an_identifier_still_journals_the_publication(monkeypatc
     assert outcome["ok"] is True
     rows = _journal(public_id)
     assert len(rows) == 1
-    assert rows[0].status == "posted"
+    assert rows[0].status == "unknown"
     assert rows[0].remote_id is None
+
+
+def test_publish_without_a_verified_reference_journals_unknown_and_retains_remote_id(monkeypatch):
+    public_id, post_id = _seed_channel()
+
+    outcome = _publish(
+        monkeypatch,
+        DzenPublishResult(
+            status="posted",
+            url="https://dzen.ru/profile/a/abcdef?session=discard",
+            remote_id="bad/id",
+        ),
+        post_id,
+    )
+
+    assert outcome["ok"] is True
+    assert outcome["remote_id"] == "bad/id"
+    rows = _journal(public_id)
+    assert len(rows) == 1
+    assert rows[0].status == "unknown"
+    assert rows[0].remote_id == "bad/id"
+    assert rows[0].url == "https://dzen.ru/profile/a/abcdef"
 
 
 def test_a_retry_keeps_the_identifier_the_first_attempt_stored(monkeypatch):
@@ -301,7 +363,7 @@ def test_a_retry_keeps_the_identifier_the_first_attempt_stored(monkeypatch):
     _publish(monkeypatch, DzenPublishResult(status="posted"), post_id)
 
     rows = _journal(public_id)
-    assert [row.status for row in rows] == ["posted", "posted"]
+    assert [row.status for row in rows] == ["posted", "unknown"]
     assert rows[0].remote_id == OUR_REF
     assert rows[1].remote_id is None
 

@@ -58,7 +58,7 @@ chat ids a collector needs even to ask a question.
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Sequence
 
 from sqlalchemy import case, func, or_, select
 from sqlalchemy.exc import SQLAlchemyError
@@ -75,7 +75,7 @@ from tgfarm.db.session import session_scope
 # that computes format rates and with the sweep that repairs the rows: a coverage
 # audit and an analytics report that disagree about what a phantom publication is
 # would be the second copy of that rule, which is how this repo drifted before.
-from tgfarm.s8_analytics.formats import EVIDENCE_RULES, RULE_MESSAGE_ID
+from tgfarm.s8_analytics.formats import EVIDENCE_RULES, RULE_MESSAGE_ID, _verified_material_url
 
 log = get_logger(__name__)
 
@@ -240,12 +240,59 @@ def _ratio(numerator: int, denominator: int) -> float | None:
     return round(numerator / denominator, 4)
 
 
-def _proof_condition(platform: str):
+def _verified_journal_public_ids(
+    session: Any, platform: str, public_ids: Sequence[str],
+) -> set[str]:
+    """Find material-verified journal receipts without an unbounded SQL IN."""
+    ordered = sorted({str(value) for value in public_ids if value is not None})
+    expected_message_ids: dict[str, Any] = {}
+    if platform == "telegram" and ordered:
+        for start in range(0, len(ordered), 500):
+            chunk = ordered[start : start + 500]
+            expected_message_ids.update(
+                (str(public_id), message_id)
+                for public_id, message_id in session.execute(
+                    select(PostRow.public_id, PostRow.tg_message_id)
+                    .join(ChannelRow, ChannelRow.id == PostRow.channel_id)
+                    .where(
+                        PostRow.status == "published",
+                        func.lower(ChannelRow.platform) == platform,
+                        PostRow.public_id.in_(chunk),
+                        PostRow.tg_message_id.isnot(None),
+                    )
+                ).all()
+            )
+        ordered = sorted(expected_message_ids)
+    verified: set[str] = set()
+    for start in range(0, len(ordered), 500):
+        chunk = ordered[start : start + 500]
+        journals = session.execute(
+            select(CrosspostLog.post_public_id, CrosspostLog.url).where(
+                CrosspostLog.platform == platform,
+                CrosspostLog.status == "posted",
+                CrosspostLog.post_public_id.in_(chunk),
+                CrosspostLog.url.isnot(None),
+            )
+        ).all()
+        verified.update(
+            str(public_id)
+            for public_id, url in journals
+            if _verified_material_url(
+                platform, url,
+                message_id=expected_message_ids.get(str(public_id)),
+            ) is not None
+        )
+    return verified
+
+
+def _proof_condition(
+    platform: str, *, session: Any, public_ids: Sequence[str],
+):
     """SQL for «anything on the platform side can point at this publication».
 
-    The rules are imported from `s8_analytics.formats`, which imports them from
-    the sweep in `maintenance` - one definition of a phantom publication, so the
-    coverage audit and the repair can never disagree about what it is counting.
+    Material URLs use S7's Python URL validator. Validate candidate journal rows
+    in chunks, then pass their post IDs to SQL rather than issuing one query per
+    post, exceeding SQLite's bind limit, or inventing a weaker SQL URL grammar.
 
     ``None`` when the platform has no rule yet. That is not proof: it is the
     absence of a way to disprove, and the rows are counted under
@@ -255,17 +302,11 @@ def _proof_condition(platform: str):
     rule = EVIDENCE_RULES.get(platform)
     if rule is None:
         return None
+    verified = _verified_journal_public_ids(session, platform, public_ids)
+    proof = PostRow.public_id.in_(sorted(verified))
     if rule == RULE_MESSAGE_ID:
-        return PostRow.tg_message_id.isnot(None)
-    return (
-        select(CrosspostLog.id)
-        .where(
-            CrosspostLog.post_public_id == PostRow.public_id,
-            CrosspostLog.platform == platform,
-            CrosspostLog.status == "posted",
-        )
-        .exists()
-    )
+        proof = proof & PostRow.tg_message_id.isnot(None)
+    return proof
 
 
 #: A journal row that carries something to point at — an id or a URL.
@@ -312,9 +353,9 @@ def _platform_keys() -> set[str]:
 
 def _platform_facts(platform: str) -> dict[str, Any]:
     askable_posts: int | None = None
-    proof = _proof_condition(platform)
     published_filters = (PostRow.status == "published", func.lower(ChannelRow.platform) == platform)
     with session_scope() as session:
+        proof = EVIDENCE_RULES.get(platform)
         published = int(
             session.execute(
                 select(func.count(PostRow.id))
@@ -357,16 +398,22 @@ def _platform_facts(platform: str) -> dict[str, Any]:
             .where(func.lower(ChannelRow.platform) == platform)
         ).scalar_one_or_none()
         # What the platform itself can point at, kept apart from the count of rows
-        # that merely claim it: `published` is what the farm wrote down, and a dry
-        # run used to write that down too.
-        published_evidenced = int(
-            session.execute(
-                select(func.count(PostRow.id))
+        # that merely claim it. Material URL validation happens in Python, then
+        # measured counts are accumulated in small SQL chunks to stay below
+        # SQLite's bind-variable ceiling on large archives.
+        evidence_public_ids: set[str] = set()
+        if proof is not None:
+            published_public_ids = session.execute(
+                select(PostRow.public_id)
                 .join(ChannelRow, ChannelRow.id == PostRow.channel_id)
-                .where(*(published_filters + ((proof,) if proof is not None else ())))
-            ).scalar_one()
-            or 0
-        )
+                .where(*published_filters)
+            ).scalars().all()
+            evidence_public_ids = _verified_journal_public_ids(
+                session, platform, published_public_ids,
+            )
+            published_evidenced = len(evidence_public_ids)
+        else:
+            published_evidenced = published
         # Snapshots only cover the output when they hang off a publication: a
         # snapshot of a draft is a measurement of something nobody published.
         measured_published = int(
@@ -381,23 +428,21 @@ def _platform_facts(platform: str) -> dict[str, Any]:
             ).scalar_one()
             or 0
         )
-        measured_evidenced = int(
-            session.execute(
-                select(func.count(func.distinct(PostStat.post_id)))
-                .join(PostRow, PostRow.id == PostStat.post_id)
-                .join(ChannelRow, ChannelRow.id == PostRow.channel_id)
-                .where(
-                    *(
-                        (
-                            func.lower(ChannelRow.platform) == platform,
-                            PostRow.status == "published",
-                        )
-                        + ((proof,) if proof is not None else ())
-                    )
+        if proof is None:
+            measured_evidenced = measured_published
+        else:
+            measured_evidenced = 0
+            evidence_ids = sorted(evidence_public_ids)
+            for start in range(0, len(evidence_ids), 500):
+                chunk = evidence_ids[start : start + 500]
+                measured_evidenced += int(
+                    session.execute(
+                        select(func.count(func.distinct(PostStat.post_id)))
+                        .join(PostRow, PostRow.id == PostStat.post_id)
+                        .where(PostRow.public_id.in_(chunk))
+                    ).scalar_one()
+                    or 0
                 )
-            ).scalar_one()
-            or 0
-        )
         # Attribution as posts rather than as journal rows, so a platform whose
         # 399 publications were never measured once cannot read as 399 attributed.
         attributed_posts = int(

@@ -97,10 +97,8 @@ def _channel(platform: str) -> str:
     return channel_id
 
 
-#: `crosspost_logs` shapes a test can ask for: the journal status it writes, and
-#: whether it carries a remote id and URL. `posted_without_id` is the live dzen
-#: shape (29 of its 37 publications) that `maintenance` reports and deliberately
-#: leaves alone — a publication whose identifier the parser never found.
+#: Journal status and whether a fixture carries a material URL plus remote ID.
+#: `posted_without_id` deliberately carries neither; a posted label is not proof.
 JOURNAL_KINDS: dict[str, tuple[str, bool]] = {
     "posted": ("posted", True),
     "posted_without_id": ("posted", False),
@@ -152,7 +150,12 @@ def _publish(
                 )
             )
         if journal == "auto":
-            kind = "posted" if platform in ("dzen", "vk") else None
+            kind = (
+                "posted"
+                if platform in ("dzen", "vk")
+                or (platform == "telegram" and tg_message_id is not None)
+                else None
+            )
         else:
             kind = journal
         if kind:
@@ -163,7 +166,15 @@ def _publish(
                     platform=platform,
                     status=row_status,
                     remote_id=f"remote-{uuid4().hex[:6]}" if has_ref else None,
-                    url=f"https://example.invalid/{uuid4().hex[:6]}" if has_ref else None,
+                    url=(
+                        f"https://dzen.ru/a/au{uuid4().hex[:10]}"
+                        if platform == "dzen"
+                        else f"https://vk.com/wall-123_{post.id}"
+                        if platform == "vk"
+                        else f"https://t.me/NewsChannel/{tg_message_id}"
+                        if platform == "telegram" and tg_message_id is not None
+                        else f"https://example.invalid/{uuid4().hex[:6]}"
+                    ) if has_ref else None,
                     created_at=NOW,
                 )
             )
@@ -289,24 +300,67 @@ def test_evidenced_average_divides_by_the_evidenced_sample_only():
     assert publication["evidence_status"] == EVIDENCE_MIXED
 
 
-def test_posted_journal_without_an_identifier_is_still_evidence():
-    """A missing id is not a missing publication — 29 of the live 37 dzen rows.
-
-    `maintenance` reports these as `posted_without_id` and deliberately leaves
-    them alone; treating them as unevidenced would un-publish real work and make
-    the two readings of the same rows disagree.
-    """
+def test_posted_journal_without_a_material_url_is_not_evidence():
+    """A posted label alone must not feed a format lesson or coverage proof."""
     channel = _channel("dzen")
     fmt = _fmt()
     _publish(channel, fmt, engagement=11, journal="posted_without_id")
 
     publication = _publication(_report("dzen"), fmt)
 
-    assert publication["published_evidenced"] == 1
-    assert publication["published_unevidenced"] == 0
-    assert publication["sample_size"] == 1
-    assert publication["avg_engagement"] == pytest.approx(11.0)
-    assert publication["evidence_status"] == EVIDENCE_OK
+    assert publication["published_evidenced"] == 0
+    assert publication["published_unevidenced"] == 1
+    assert publication["sample_size"] == 0
+    assert publication["avg_engagement"] is None
+    assert publication["evidence_status"] == EVIDENCE_NEVER
+
+
+@pytest.mark.parametrize("platform,url,confirmed", (
+    ("telegram", "https://t.me/NewsChannel/105", True),
+    ("telegram", "https://t.me/c/123456789/105", True),
+    ("telegram", "https://t.me/NewsChannel/999", False),
+    ("telegram", None, False),
+    ("telegram", "https://t.me/s/NewsChannel/105", False),
+    ("dzen", "https://dzen.ru/a/auVerifiedArticle", True),
+    ("dzen", "https://dzen.ru/media/publisher/verified-article", True),
+    ("dzen", None, False),
+    ("dzen", "https://dzen.ru/profile/editor/create", False),
+    ("dzen", "https://elsewhere.example/a/auVerifiedArticle", False),
+    ("dzen", "https://dzen.ru@elsewhere.example/a/auVerifiedArticle", False),
+    ("vk", "https://vk.com/wall-123_456", True),
+    ("vk", "https://www.vk.com/wall123_456", True),
+    ("vk", None, False),
+    ("vk", "https://vk.com/feed", False),
+    ("vk", "https://elsewhere.example/wall-123_456", False),
+    ("vk", "https://vk.com/wall-123_0", False),
+))
+def test_material_url_evidence_agrees_in_formats_planner_and_coverage(platform, url, confirmed):
+    before = _coverage_row(platform)
+    channel = _channel(platform)
+    fmt = _fmt()
+    message_id = 105 if platform == "telegram" else None
+    public_id = _publish(
+        channel, fmt, engagement=11, tg_message_id=message_id,
+        journal="posted_without_id",
+    )
+    with session_scope() as session:
+        journal = session.execute(select(CrosspostLog).where(
+            CrosspostLog.post_public_id == public_id,
+        )).scalar_one()
+        journal.url = url
+
+    report = _report(platform)
+    publication = _publication(report, fmt)
+    assert publication["published_evidenced"] == int(confirmed)
+    assert publication["published_unevidenced"] == int(not confirmed)
+    assert publication["sample_size"] == int(confirmed)
+    assert publication["avg_engagement"] == (11.0 if confirmed else None)
+    history = planner_history(platform=platform, days=WINDOW_DAYS, now=NOW)[fmt]
+    assert history["measured"] == int(confirmed)
+    delta = _delta(before, _coverage_row(platform))
+    assert delta["published_evidenced"] == int(confirmed)
+    assert delta["published_unevidenced"] == int(not confirmed)
+    assert delta["measured_evidenced"] == int(confirmed)
 
 
 def test_unrulled_platform_keeps_the_legacy_numbers_and_names_the_missing_rule():

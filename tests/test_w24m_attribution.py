@@ -189,3 +189,54 @@ def test_crosspost_log_without_remote_id_is_unknowable(db):
     finally:
         db.execute(delete(CrosspostLog).where(CrosspostLog.platform == platform))
         db.commit()
+
+
+def test_dzen_attribution_denominator_requires_valid_material_urls(db):
+    suffix = _uid()
+    public_ids = [f"w24m-dzen-{suffix}-{name}" for name in ("valid", "missing", "invalid")]
+    before = attribution_report(days=1, platforms=("dzen",))["platforms"]["dzen"]["publications"]
+    db.add_all(
+        [
+            CrosspostLog(
+                post_public_id=public_ids[0], platform="dzen", status="posted",
+                remote_id="valid-article-id", url="https://dzen.ru/a/auVerifiedArticle123",
+                created_at=_now(),
+            ),
+            CrosspostLog(
+                post_public_id=public_ids[1], platform="dzen", status="posted",
+                remote_id="missing-url-id", url=None, created_at=_now(),
+            ),
+            CrosspostLog(
+                post_public_id=public_ids[2], platform="dzen", status="posted",
+                remote_id="invalid-url-id", url="https://dzen.ru/profile/editor/create",
+                created_at=_now(),
+            ),
+        ]
+    )
+    db.commit()
+    try:
+        after = attribution_report(days=1, platforms=("dzen",))["platforms"]["dzen"]["publications"]
+        assert after - before == 1
+    finally:
+        db.execute(delete(CrosspostLog).where(CrosspostLog.post_public_id.in_(public_ids)))
+        db.commit()
+
+
+def test_telegram_receipt_journal_is_not_a_second_publication(db):
+    suffix = _uid()
+    channel_id = f"w24m-tg-receipt-{suffix}"
+    before = attribution_report(days=1, platforms=("telegram",))["platforms"]["telegram"]["publications"]
+    post = _seed_tg_post(db, channel_id, tg_message_id=4242, with_stat=False)
+    db.add(
+        CrosspostLog(
+            post_public_id=post.public_id, platform="telegram", status="posted",
+            remote_id="4242", url="https://t.me/NewsChannel/4242", created_at=_now(),
+        )
+    )
+    db.commit()
+    try:
+        after = attribution_report(days=1, platforms=("telegram",))["platforms"]["telegram"]["publications"]
+        assert after - before == 1
+    finally:
+        db.execute(delete(CrosspostLog).where(CrosspostLog.post_public_id == post.public_id))
+        _purge(db, channel_id)
