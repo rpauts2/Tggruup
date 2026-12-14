@@ -14,11 +14,13 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import sessionmaker
 
 from tgfarm.config import Persona
 from tgfarm.core.schemas import Cluster, ItemScored
-from tgfarm.db.models import Channel, Post, PostStat
+from tgfarm.db import session as session_mod
+from tgfarm.db.models import Base, Channel, CrosspostLog, Post, PostStat
 from tgfarm.db.session import session_scope
 from tgfarm.s4_generation import format_plan_for
 from tgfarm.s8_analytics.formats import format_performance, planner_history
@@ -27,23 +29,22 @@ from tgfarm.s10_format import LENGTH_BUDGET, MIN_HISTORY_SAMPLE, plan_for_cluste
 RU = Persona(id="ru", title="Канал", niche="business", min_chars=150, max_chars=700)
 TOPIC = "ЦБ сохранил ставку на уровне 19%"
 
-#: Channels and posts this module writes. The session DB is shared with the rest
-#: of the suite, and `format_performance` reads a time window, so leftovers here
-#: would silently become another test's evidence.
+#: Each test uses a temporary database so real supported platform fixtures cannot
+#: become another module's performance evidence.
 _seeded_channels: list[str] = []
 
 
 def _unique(platform: str) -> str:
-    """A platform name nobody else's fixture writes to.
-
-    The suite shares one database for the session, so a plain `vk` row here would
-    be counted by another module's totals and vice versa.
-    """
-    return f"{platform}_{uuid4().hex[:8]}".lower()[:32]
+    """Use supported platform identity in a separate database per test."""
+    return platform if platform in {"telegram", "vk", "dzen"} else "telegram"
 
 
 @pytest.fixture(autouse=True)
-def _clean_seeded_rows():
+def _clean_seeded_rows(tmp_path, monkeypatch):
+    engine = create_engine(f"sqlite:///{(tmp_path / 'format_planner.db').as_posix()}")
+    Base.metadata.create_all(engine)
+    monkeypatch.setattr(session_mod, "_engine", engine)
+    monkeypatch.setattr(session_mod, "_SessionFactory", sessionmaker(bind=engine, expire_on_commit=False))
     yield
     from sqlalchemy import delete
 
@@ -58,6 +59,7 @@ def _clean_seeded_rows():
             session.execute(delete(Post).where(Post.id.in_(post_ids)))
         session.execute(delete(Channel).where(Channel.id.in_(_seeded_channels)))
     _seeded_channels.clear()
+    engine.dispose()
 
 
 def _cluster(n_items: int = 3, text_len: int = 900) -> Cluster:
@@ -101,14 +103,29 @@ def _seed(
             )
             session.add(post)
             session.flush()
+            post.tg_chat_id = -100901 if platform == "telegram" else None
+            post.tg_message_id = post.id if platform == "telegram" else None
+            material = (
+                f"tg:-100901:{post.id}" if platform == "telegram" else
+                f"https://vk.com/wall-901_{post.id}" if platform == "vk" else
+                f"https://dzen.ru/a/article_{post.id}"
+            )
+            url = f"https://t.me/c/901/{post.id}" if platform == "telegram" else material
+            session.add(CrosspostLog(post_public_id=post.public_id, platform=platform,
+                                     status="posted", url=url, remote_id=str(post.id)))
             if index < measured:
+                observed = datetime.now(UTC)
                 session.add(
                     PostStat(
                         post_id=post.id,
+                        platform=platform, material_key=material,
+                        collector={"telegram": "tg_mtproto_v1", "vk": "vk_wall_v1",
+                                   "dzen": "dzen_studio_v1"}[platform],
+                        observed_day=observed.date().isoformat(),
                         reactions=engagement,
                         comments=0,
                         forwards=0,
-                        collected_at=datetime.now(UTC),
+                        collected_at=observed,
                     )
                 )
 
@@ -159,6 +176,10 @@ def test_platform_scope_excludes_other_platforms():
         "avg_engagement": 80.0,
         "reliable": True,
         "n": 4,
+        "trusted_measured": 4,
+        "legacy_measured": 0,
+        "invalid_snapshots": 0,
+        "provenance": "metric-provenance-v1",
     }
     # Дзен's evidence stays out of VK's report, and the other way round.
     assert "analysis" not in vk_report["formats"]

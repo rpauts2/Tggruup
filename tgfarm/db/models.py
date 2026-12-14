@@ -246,6 +246,13 @@ class PostStat(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     post_id: Mapped[int] = mapped_column(ForeignKey("posts.id", ondelete="CASCADE"), index=True)
+    # Storage preparation only: legacy snapshots have unknown origin, so no
+    # default/backfill may assign them a platform, collector, material or day.
+    # Writers must coordinate their upserts/readers before filling this identity.
+    platform: Mapped[str | None] = mapped_column(String(32))
+    collector: Mapped[str | None] = mapped_column(String(64))
+    material_key: Mapped[str | None] = mapped_column(String(256))
+    observed_day: Mapped[str | None] = mapped_column(String(10))
     # Dzen distinguishes impressions and openings from completed reads; keeping
     # all three makes CTR and read-through measurable instead of guessing from
     # views alone.
@@ -257,7 +264,14 @@ class PostStat(Base):
     forwards: Mapped[int] = mapped_column(Integer, default=0)
     collected_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
-    __table_args__ = (Index("ix_post_stats_post_time", "post_id", "collected_at"),)
+    __table_args__ = (
+        Index("ix_post_stats_post_time", "post_id", "collected_at"),
+        Index(
+            "uq_post_stats_material_collector_day",
+            "platform", "material_key", "collector", "observed_day",
+            unique=True,
+        ),
+    )
 
 
 class ChannelStat(Base):

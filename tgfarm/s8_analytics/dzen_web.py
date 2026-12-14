@@ -915,20 +915,10 @@ def _write_state(payload: dict[str, Any]) -> None:
 def metrics_status() -> dict[str, Any]:
     state = _read_state()
     with session_scope() as session:
-        count = session.execute(
-            select(func.count(PostStat.id))
-            .join(PostRow, PostRow.id == PostStat.post_id)
-            .join(ChannelRow, ChannelRow.id == PostRow.channel_id)
-            .where(ChannelRow.platform == "dzen")
-        ).scalar_one()
-        latest = session.execute(
-            select(PostStat.collected_at)
-            .join(PostRow, PostRow.id == PostStat.post_id)
-            .join(ChannelRow, ChannelRow.id == PostRow.channel_id)
-            .where(ChannelRow.platform == "dzen")
-            .order_by(desc(PostStat.collected_at))
-            .limit(1)
-        ).scalar_one_or_none()
+        from tgfarm.s8_analytics.attribution import load_metric_provenance
+
+        provenance = load_metric_provenance(session)
+        metric = provenance["platforms"].get("dzen") or {}
         mapped = session.execute(
             select(func.count(CrosspostLog.id)).where(
                 CrosspostLog.platform == "dzen", CrosspostLog.status == "posted"
@@ -950,14 +940,21 @@ def metrics_status() -> dict[str, Any]:
             .join(ChannelRow, ChannelRow.id == PostRow.channel_id)
             .where(ChannelRow.platform == "dzen", PostRow.status == "published")
         ).scalar_one()
-        measured_posts = session.execute(
-            select(func.count(func.distinct(PostStat.post_id)))
-            .join(PostRow, PostRow.id == PostStat.post_id)
-            .join(ChannelRow, ChannelRow.id == PostRow.channel_id)
-            .where(ChannelRow.platform == "dzen")
-        ).scalar_one()
+    count = int(metric.get("known", 0)) + int(metric.get("legacy_inferred", 0))
+    dates = [
+        datetime.fromisoformat(value) for value in (
+            metric.get("last_known_at"), metric.get("last_legacy_at")
+        ) if value
+    ]
+    latest = max(dates) if dates else None
+    measured_posts = int(metric.get("measured_posts", 0))
     return {
         "enabled": get_settings().dzen_stats_enabled,
+        "provenance": provenance,
+        "trusted_measured": int(metric.get("trusted_measured", 0)),
+        "trusted_with_signal": int(metric.get("trusted_with_signal", 0)),
+        "trusted_coverage": metric.get("trusted_coverage"),
+        "legacy_inferred": int(metric.get("legacy_inferred", 0)),
         "snapshots": int(count or 0),
         "published_posts": int(published_posts or 0),
         "measured_posts": int(measured_posts or 0),

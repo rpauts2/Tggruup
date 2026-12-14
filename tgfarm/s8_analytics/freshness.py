@@ -1,16 +1,15 @@
 """How fresh are the metrics we actually have, platform by platform.
 
-``post_stats`` is an append-only set of snapshots: a platform either has rows
+``post_stats`` holds dated snapshots: a platform either has rows
 that were really collected or it has nothing. This module reports that
 difference instead of printing zeroes. Absent data becomes ``never`` (nothing
 collected yet) or ``blocked`` (collection is impossible for a named reason),
 never a fabricated ``0``.
 
-Attribution goes through ``PostStat.post_id -> Post.channel_id ->
-Channel.platform``: a snapshot row says nothing about its platform on its own.
-That is the only attribution the schema stores, so a snapshot taken for a
-crossposted VK/Dzen publication is counted under the platform of the channel
-that owns the post, not under the destination it was copied to.
+Known snapshots follow their validated stored platform/material/collector
+identity. Only all-NULL legacy rows infer a platform through their owning
+Channel, explicitly marked UNKNOWN. Trusted coverage additionally requires
+an exact published receipt and globally unambiguous material ownership.
 
 Timestamps are returned as ISO 8601 strings in UTC so the result is directly
 JSON-serialisable for the API layer.
@@ -72,6 +71,7 @@ from tgfarm.db.session import session_scope
 from tgfarm.platforms import CATALOG
 from tgfarm.s8_analytics.coverage import SCHEDULED_COLLECTORS, SESSION_GATED_COLLECTORS
 from tgfarm.s8_analytics.formats import _verified_material_url
+from tgfarm.s8_analytics.attribution import load_metric_provenance
 
 log = get_logger(__name__)
 
@@ -177,45 +177,26 @@ def _vk_token_present() -> bool:
     return bool(str(getattr(settings, "vk_user_token", "") or "").strip())
 
 
-def _load_facts() -> tuple[dict[str, dict[str, Any]], int, int, int, str | None]:
-    """One session, read-only: per-platform index, totals, and blocker evidence.
+def _load_facts(provenance: dict[str, Any] | None = None) -> tuple[dict[str, dict[str, Any]], int, int, int, str | None]:
+    """Per-platform index, totals, and blockers from one shared provenance read.
 
     Returns ``(index, snapshots_total, vk_meaningful, dzen_publications, error)``.
     On a database that was never bootstrapped the read fails; a dashboard should
     show that failure instead of a 500 or invented ``never`` statuses.
     """
     try:
-        with session_scope() as session:
-            grouped = session.execute(
-                select(
-                    ChannelRow.platform,
-                    func.count(PostStat.id),
-                    func.max(PostStat.collected_at),
-                )
-                .select_from(PostStat)
-                .join(PostRow, PostRow.id == PostStat.post_id)
-                .join(ChannelRow, ChannelRow.id == PostRow.channel_id)
-                .group_by(ChannelRow.platform)
-            ).all()
-            snapshots_total = int(
-                session.execute(select(func.count(PostStat.id))).scalar_one() or 0
-            )
-            vk_meaningful = int(
-                session.execute(
-                    select(func.count(PostStat.id))
-                    .join(PostRow, PostRow.id == PostStat.post_id)
-                    .join(ChannelRow, ChannelRow.id == PostRow.channel_id)
-                    .where(ChannelRow.platform == "vk", or_(*_NON_ZERO_COUNTERS))
-                ).scalar_one()
-                or 0
-            )
-            dzen_publications = len(
-                {
-                    str(public_id)
-                    for public_id, url in session.execute(_dzen_publications_query()).all()
-                    if _verified_material_url("dzen", url) is not None
-                }
-            )
+        if provenance is None:
+            with session_scope() as session:
+                provenance = load_metric_provenance(session)
+        grouped = []
+        for platform, item in provenance["platforms"].items():
+            known_at = datetime.fromisoformat(item["last_known_at"]) if item.get("last_known_at") else None
+            legacy_at = datetime.fromisoformat(item["last_legacy_at"]) if item.get("last_legacy_at") else None
+            latest = max((value for value in (known_at, legacy_at) if value is not None), default=None)
+            grouped.append((platform, int(item["known"]) + int(item["legacy_inferred"]), latest))
+        snapshots_total = int(provenance["snapshots_total"])
+        vk_meaningful = int(provenance["platforms"].get("vk", {}).get("measured_with_signal", 0))
+        dzen_publications = int(provenance["platforms"].get("dzen", {}).get("published_materials", 0))
     except SQLAlchemyError as exc:
         detail = redact_sensitive_text(exc, limit=200)
         log.warning("s8: freshness read failed: %s", detail)
@@ -394,15 +375,26 @@ def _table_is_here(session, name: str) -> bool:
         return False
 
 
-def _table_facts(session, table, platform: str | None) -> tuple[int, datetime | None]:
+def _table_facts(session, table, platform: str | None, provenance=None) -> tuple[int, datetime | None]:
     """Rows and the newest ``collected_at``, counted inside one destination table.
 
-    A shared table says nothing about its platform on its own, so it is
-    attributed the only way the schema stores (``post_id -> Post.channel_id ->
-    Channel.platform``); a table with no ``post_id`` belongs to exactly one
-    collector and is therefore counted whole.
+    PostStat uses validated stored origin plus explicit UNKNOWN legacy inference.
+    Other shared post tables are scoped through the owning channel; a table
+    with no ``post_id`` belongs to its collector and is counted whole.
     """
     dated = table.c["collected_at"] if "collected_at" in table.c else None
+    if table.name == "post_stats" and platform is not None:
+        report = provenance if provenance is not None else load_metric_provenance(session)
+        metric = report["platforms"].get(platform) or {}
+        timestamps = [
+            datetime.fromisoformat(value) for value in (
+                metric.get("last_known_at"), metric.get("last_legacy_at")
+            ) if value
+        ]
+        return (
+            int(metric.get("known", 0)) + int(metric.get("legacy_inferred", 0)),
+            max(timestamps) if timestamps else None,
+        )
     if "post_id" in table.c and platform is not None:
         stmt = (
             select(func.count(), func.max(dated))
@@ -721,7 +713,7 @@ def _outside_table_row(name: str) -> dict[str, Any]:
 
 
 def _fill_collector(
-    session, row: dict[str, Any], *, current: datetime, journal_is_here: bool
+    session, row: dict[str, Any], *, current: datetime, journal_is_here: bool, provenance=None
 ) -> None:
     """Attach one collector's data claims, read from the table it is meant to feed."""
     bound, bound_source, bound_text = _row_stale_bound(row)
@@ -749,7 +741,7 @@ def _fill_collector(
         row["scheduled_but_silent"] = bool(row["scheduled"])
         return
 
-    rows, latest = _table_facts(session, table, row["platform"])
+    rows, latest = _table_facts(session, table, row["platform"], provenance)
     runs, last_run, run_status = _journal_facts(
         session, tuple(row["journal_stages"]), journal_is_here=journal_is_here
     )
@@ -823,7 +815,7 @@ def _fill_outside_table(session, row: dict[str, Any], *, current: datetime) -> N
 
 
 def _load_collectors(
-    current: datetime,
+    current: datetime, provenance=None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], str | None]:
     """Per-collector, per-registered-destination and per-orphan-table claims.
 
@@ -840,8 +832,10 @@ def _load_collectors(
     try:
         with session_scope() as session:
             journal_is_here = _table_is_here(session, PipelineRun.__tablename__)
+            if provenance is None and _table_is_here(session, "post_stats"):
+                provenance = load_metric_provenance(session)
             for row in [*collectors, *destinations]:
-                _fill_collector(session, row, current=current, journal_is_here=journal_is_here)
+                _fill_collector(session, row, current=current, journal_is_here=journal_is_here, provenance=provenance)
             for row in outside:
                 _fill_outside_table(session, row, current=current)
     except SQLAlchemyError as exc:
@@ -966,9 +960,9 @@ def metrics_freshness(now: datetime | None = None) -> dict[str, Any]:
           "error": None,
         }
 
-    ``snapshots_total`` counts every ``post_stats`` row, including rows whose
-    channel platform is not in the catalog; per-platform counts only count what
-    the catalog knows about.
+    ``snapshots_total`` counts every ``post_stats`` row, including invalid and
+    orphan identities; per-platform counts show known stored origin and inferred
+    UNKNOWN legacy rows for catalog platforms.
 
     ``collectors``, ``secondary_destinations`` and ``tables_without_collector``
     come from ``_load_collectors`` and are the per-job side of the same question: a
@@ -979,8 +973,15 @@ def metrics_freshness(now: datetime | None = None) -> dict[str, Any]:
     deliberately not derived from any of it.
     """
     current = _utc(now) or datetime.now(UTC)
-    index, snapshots_total, vk_meaningful, dzen_publications, error = _load_facts()
-    collectors, destinations, outside, collectors_error = _load_collectors(current)
+    provenance: dict[str, Any] = {"evidence": "UNKNOWN", "platforms": {}}
+    try:
+        with session_scope() as session:
+            provenance = load_metric_provenance(session)
+        index, snapshots_total, vk_meaningful, dzen_publications, error = _load_facts(provenance)
+    except SQLAlchemyError as exc:
+        index, snapshots_total, vk_meaningful, dzen_publications = {}, 0, 0, 0
+        error = redact_sensitive_text(exc, limit=200)
+    collectors, destinations, outside, collectors_error = _load_collectors(current, provenance if error is None else None)
     vk_token = _vk_token_present()
 
     platforms: dict[str, dict[str, Any]] = {}
@@ -989,6 +990,7 @@ def metrics_freshness(now: datetime | None = None) -> dict[str, Any]:
         if not platform_id:
             continue
         bucket = index.get(platform_id) or {}
+        metric = provenance["platforms"].get(platform_id) or {}
         snapshots = int(bucket.get("snapshots", 0) or 0)
         latest = bucket.get("last")
         age = _age_hours(latest, current)
@@ -1002,7 +1004,9 @@ def metrics_freshness(now: datetime | None = None) -> dict[str, Any]:
                 snapshots=snapshots,
                 age=age,
                 vk_token=vk_token,
-                vk_meaningful=vk_meaningful,
+                # Known successful zero observations are measurements. The old
+                # zero-only VK guard remains for unproven legacy reads only.
+                vk_meaningful=max(vk_meaningful, int(metric.get("trusted_measured", 0))),
                 dzen_publications=dzen_publications,
             )
         platforms[platform_id] = {
@@ -1017,6 +1021,12 @@ def metrics_freshness(now: datetime | None = None) -> dict[str, Any]:
             "stale": bool(age is not None and age > STALE_AFTER_HOURS),
             "status": status,
             "reason": reason,
+            "known_snapshots": int(provenance["platforms"].get(platform_id, {}).get("known", 0)),
+            "legacy_snapshots": int(provenance["platforms"].get(platform_id, {}).get("legacy_inferred", 0)),
+            "inferred_origin": provenance["platforms"].get(platform_id, {}).get("inferred_origin"),
+            "trusted_measured": int(provenance["platforms"].get(platform_id, {}).get("trusted_measured", 0)),
+            "trusted_with_signal": int(provenance["platforms"].get(platform_id, {}).get("trusted_with_signal", 0)),
+            "trusted_coverage": provenance["platforms"].get(platform_id, {}).get("trusted_coverage"),
         }
 
     return {
@@ -1027,6 +1037,7 @@ def metrics_freshness(now: datetime | None = None) -> dict[str, Any]:
         "platform_stale_after_hours": STALE_AFTER_HOURS,
         "stale_bound": _stale_bound_block([*collectors, *destinations, *outside]),
         "snapshots_total": snapshots_total,
+        "provenance": provenance,
         "platforms": platforms,
         "collectors": collectors,
         "secondary_destinations": destinations,

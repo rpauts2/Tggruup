@@ -36,8 +36,10 @@ from tgfarm.db.session import session_scope
 from tgfarm.s8_analytics import (
     angle_performance,
     hook_style_performance,
+    metric_trust,
     recent_metrics,
 )
+from tgfarm.s8_analytics.measurement_provenance import PROVENANCE_VERSION
 from tgfarm.s8_analytics.formats import EVIDENCE_RULES, evidence_status_for, format_performance
 from tgfarm.s8_analytics.formats import MIN_SAMPLE as FORMAT_MIN_SAMPLE
 
@@ -51,6 +53,111 @@ FORMAT_WINDOW_DAYS = 60
 # Treat the equivalent of eight posts as prior evidence. Small samples move
 # strategy weights only a little; confidence rises as real observations accrue.
 PRIOR_STRENGTH = 8.0
+
+
+def metric_provenance_valid(value: Any) -> bool:
+    """A versioned trusted-primary cohort with an actual positive material count."""
+    return (
+        isinstance(value, dict)
+        and value.get("version") == PROVENANCE_VERSION
+        and value.get("cohort") == "trusted_primary"
+        and isinstance(value.get("materials"), int)
+        and not isinstance(value.get("materials"), bool)
+        and value["materials"] > 0
+    )
+
+
+def _metric_envelope(value: dict, materials: int) -> dict:
+    return {**value, "_metric_provenance": {
+        "version": PROVENANCE_VERSION, "cohort": "trusted_primary", "materials": materials,
+    }}
+
+
+def _format_counts_valid(value: dict, sample: int) -> bool:
+    """Stored subsets cannot create measurements beyond the marked cohort."""
+    fields = (
+        "measured", "measured_evidenced", "measured_unevidenced",
+        "fresh_measured", "stale_measured", "evidenced_sample_size", "unevidenced_fresh",
+    )
+    counts = {key: value[key] for key in fields if key in value}
+    if any(isinstance(count, bool) or not isinstance(count, int)
+           or not 0 <= count <= sample for count in counts.values()):
+        return False
+    if "measured" in counts and counts["measured"] != sample:
+        return False
+    # Old marked lessons can omit either axis. Validate every declared subset,
+    # without turning an absent optional count into a fabricated measured zero.
+    for left, right in (
+        ("fresh_measured", "stale_measured"),
+        ("measured_evidenced", "measured_unevidenced"),
+    ):
+        if counts.get(left, 0) + counts.get(right, 0) > sample:
+            return False
+    for subset, parent in (
+        ("evidenced_sample_size", "fresh_measured"),
+        ("evidenced_sample_size", "measured_evidenced"),
+        ("unevidenced_fresh", "fresh_measured"),
+        ("unevidenced_fresh", "measured_unevidenced"),
+    ):
+        if subset in counts and parent in counts and counts[subset] > counts[parent]:
+            return False
+    if ("fresh_measured" in counts
+            and counts.get("evidenced_sample_size", 0) + counts.get("unevidenced_fresh", 0)
+            > counts["fresh_measured"]):
+        return False
+    return True
+
+
+def _format_display_count(value: Any) -> int | None:
+    """Malformed cached counts are absent in reports, never measured zeros."""
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def lesson_trusted(row: dict) -> bool:
+    """Operational failures remain useful; metric lessons require provenance."""
+    kind, key = row.get("kind"), str(row.get("key") or "")
+    if kind == "mistake" and key.startswith(("gate:", "pipeline:", "crosspost:")):
+        return True
+    value = row.get("value")
+    if not isinstance(value, dict) or not metric_provenance_valid(value.get("_metric_provenance")):
+        return False
+    sample = row.get("sample_size")
+    return (isinstance(sample, int) and not isinstance(sample, bool)
+            and sample > 0 and value["_metric_provenance"]["materials"] == sample
+            and (kind != "format" or _format_counts_valid(value, sample)))
+
+
+def _lesson_provenance_label(kind: str, key: str, value: Any, sample_size: Any) -> str:
+    if kind == "mistake" and key.startswith(("gate:", "pipeline:", "crosspost:")):
+        return "operational"
+    if lesson_trusted({"kind": kind, "key": key, "value": value, "sample_size": sample_size}):
+        return PROVENANCE_VERSION
+    return "UNKNOWN"
+
+
+def _trusted_performance(performance: dict) -> dict:
+    return {key: row for key, row in performance.items()
+            if isinstance(row, dict) and metric_provenance_valid(row.get("provenance"))
+            and isinstance(row.get("n"), int) and not isinstance(row.get("n"), bool)
+            and row["n"] == row["provenance"]["materials"]}
+
+
+def _lesson_weights(row: dict) -> dict[str, float] | None:
+    if not lesson_trusted(row):
+        return None
+    weights = row["value"].get("weights")
+    if not isinstance(weights, dict) or not weights:
+        return None
+    out = {}
+    for key, value in weights.items():
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        number = float(value)
+        if not math.isfinite(number) or number < 0:
+            return None
+        out[str(key)] = number
+    total = sum(out.values())
+    return out if math.isfinite(total) and total > 0 else None
 
 
 def _clamp_quality(value: float, default: float = 0.5) -> float:
@@ -199,6 +306,7 @@ def lessons(channel_id="", kind=None):
                 "confidence": r.confidence,
                 "note": r.note,
                 "updated_at": r.updated_at.isoformat() if r.updated_at else None,
+                "provenance": _lesson_provenance_label(r.kind, str(r.key), r.value, r.sample_size),
             }
             for r in rows
         ]
@@ -208,7 +316,7 @@ def best_angle_weights(channel_id):
     rows = lessons(channel_id, kind="strategy")
     for r in rows:
         if r["key"] == "angle_weights" and isinstance(r["value"], dict):
-            return {str(k): float(v) for k, v in r["value"].items()}
+            return _lesson_weights(r)
     return None
 
 
@@ -216,7 +324,7 @@ def best_hook_style_weights(channel_id):
     rows = lessons(channel_id, kind="strategy")
     for r in rows:
         if r["key"] == "hook_style_weights" and isinstance(r["value"], dict):
-            return {str(k): float(v) for k, v in r["value"].items()}
+            return _lesson_weights(r)
     return None
 
 
@@ -378,9 +486,15 @@ def learn_format_lessons(
             "reason": "площадка канала неизвестна: смешивать платформы в одном уроке нельзя",
         }
 
-    report = format_performance(window, platform=platform_key, now=now)
+    report = format_performance(window, platform=platform_key, now=now, trusted_only=True)
     min_sample = max(1, int(report.get("min_sample") or FORMAT_MIN_SAMPLE))
     formats = report.get("formats") or {}
+    trusted_formats = {key: item for key, item in formats.items()
+                       if item.get("provenance") == PROVENANCE_VERSION
+                       and isinstance(item.get("measured"), int)
+                       and not isinstance(item.get("measured"), bool)
+                       and item["measured"] > 0
+                       and item.get("trusted_measured") == item["measured"]}
     # Same posts, second question: `formats` answers «was it measured», this
     # answers «is that measurement still live». Both are stored, because a lesson
     # is read long after the window it came from is gone, and a reader then has no
@@ -390,7 +504,7 @@ def learn_format_lessons(
     # Read here instead of re-summed, so learning and the report cannot drift.
     report_publication = report.get("publication") or {}
     stale_after_days = int(report.get("stale_after_days") or 0)
-    measured_total = sum(int(item.get("measured") or 0) for item in formats.values())
+    measured_total = sum(int(item.get("measured") or 0) for item in trusted_formats.values())
     # The platform baseline is the mean over measured posts and nothing else. A
     # format S8 now reports without a rate also has no measurements, so it brings
     # neither a sum nor a weight to this line: the absent rate is multiplied by its
@@ -399,7 +513,7 @@ def learn_format_lessons(
     # `tests/test_unmeasured_format_rate.py` pins from the report side.
     engagement_total = sum(
         float(item.get("avg_engagement") or 0.0) * int(item.get("measured") or 0)
-        for item in formats.values()
+        for item in trusted_formats.values()
     )
     baseline = engagement_total / measured_total if measured_total else 0.0
 
@@ -411,7 +525,7 @@ def learn_format_lessons(
         fmt = str(raw_format or "").strip().lower()
         if not fmt:
             continue
-        measured = int(item.get("measured") or 0)
+        measured = int(item.get("measured") or 0) if raw_format in trusted_formats else 0
         published = int(item.get("published") or 0)
         evidence = measurement.get(fmt) or {}
         fresh = int(evidence.get("fresh") or 0)
@@ -526,6 +640,7 @@ def learn_format_lessons(
             "evidenced_avg_engagement": _rounded_or_none(evidenced_average),
             "fresh_evidenced_avg_engagement": _rounded_or_none(fresh_evidenced_average),
         }
+        value = _metric_envelope(value, measured)
         evidence_tail = (
             ""
             if evidence_status == "ok"
@@ -645,15 +760,21 @@ def format_lessons(
             continue
         sample_size = int(row.get("sample_size") or 0)
         min_sample = max(1, int(value.get("min_sample") or FORMAT_MIN_SAMPLE))
-        measured = int(value.get("measured") or sample_size)
+        measured = _format_display_count(value.get("measured", sample_size))
         # A row that declares its provable subset is judged on that subset; a row
         # written before the gate existed declares nothing and keeps its old ladder.
         declared_evidenced = value.get("measured_evidenced")
+        measured_evidenced = _format_display_count(value.get("measured_evidenced", measured))
+        measured_unevidenced = _format_display_count(value.get("measured_unevidenced", 0))
+        malformed_count = any(count is None for count in (
+            measured, measured_evidenced, measured_unevidenced,
+        ))
         state = (
+            "provenance_unknown" if malformed_count else
             str(value.get("state") or "")
             or _format_state(
                 sample_size, measured, min_sample,
-                evidenced=None if declared_evidenced is None else int(declared_evidenced),
+                evidenced=None if declared_evidenced is None else measured_evidenced,
             )
         )
         out.append(
@@ -666,10 +787,8 @@ def format_lessons(
                 "min_sample": min_sample,
                 "state": state,
                 "reliable": state == "reliable",
-                "measured_evidenced": (
-                    measured if declared_evidenced is None else int(declared_evidenced)
-                ),
-                "measured_unevidenced": int(value.get("measured_unevidenced") or 0),
+                "measured_evidenced": measured_evidenced,
+                "measured_unevidenced": measured_unevidenced,
                 "published_unevidenced": int(value.get("published_unevidenced") or 0),
                 "publication_evidence": str(value.get("publication_evidence") or ""),
                 "reason": row.get("note") or "",
@@ -684,7 +803,7 @@ def format_lessons(
         )
     )
     if reliable_only:
-        out = [item for item in out if item["reliable"]]
+        out = [item for item in out if item["reliable"] and lesson_trusted(item)]
     return out
 
 
@@ -801,7 +920,14 @@ def best_hours(channel_id):
     """
     rows = lessons(channel_id, kind="slot")
     out = sorted(rows, key=lambda r: r["score"], reverse=True)
-    return [int(r["key"]) for r in out if r["sample_size"] >= MIN_SAMPLES][:5]
+    hours = []
+    for row in out:
+        key = str(row.get("key") or "")
+        if key not in {str(hour) for hour in range(24)}:
+            continue
+        if row["sample_size"] >= MIN_SAMPLES and lesson_trusted(row):
+            hours.append(int(key))
+    return hours[:5]
 
 
 def mistakes(channel_id):
@@ -969,7 +1095,7 @@ def _record_recent_failures(channel_id: str) -> int:
 
 def _learn_channel(channel_id):
     learned = 0
-    perf = angle_performance(14, channel_id=channel_id)
+    perf = _trusted_performance(angle_performance(14, channel_id=channel_id))
     if perf:
         baseline, evidence = _confidence_weighted_qualities(perf)
         # No `kind="angle"` row is written here any more. The loop that wrote one
@@ -1008,13 +1134,13 @@ def _learn_channel(channel_id):
             worst = min(qualities, key=lambda angle: qualities[angle])
             sample_total = sum(item["n"] for item in evidence.values())
             _upsert(
-                channel_id, "strategy", "angle_weights", adjusted,
+                channel_id, "strategy", "angle_weights", _metric_envelope({"weights": adjusted}, sample_total),
                 max(qualities.values()), sample_total, _sample_confidence(sample_total),
                 "baseline=%.3f best=%s worst=%s" % (baseline, best, worst),
             )
             learned += 1
             _upsert(
-                channel_id, "tactic", "best_angle", {"angle": best}, qualities[best],
+                channel_id, "tactic", "best_angle", _metric_envelope({"angle": best}, evidence[best]["n"]), qualities[best],
                 evidence[best]["n"], _sample_confidence(evidence[best]["n"]),
                 "best angle: %s" % best,
             )
@@ -1022,7 +1148,7 @@ def _learn_channel(channel_id):
             if worst != best:
                 _upsert(
                     channel_id, "mistake", "worst_angle",
-                    {"angle": worst, "quality": qualities[worst]}, qualities[worst],
+                    _metric_envelope({"angle": worst, "quality": qualities[worst]}, evidence[worst]["n"]), qualities[worst],
                     evidence[worst]["n"], _sample_confidence(evidence[worst]["n"]),
                     "weak angle: %s" % worst,
                 )
@@ -1031,7 +1157,7 @@ def _learn_channel(channel_id):
                 # Remove yesterday's anti-pattern when the same angle now leads.
                 _drop_lesson(channel_id, "mistake", "worst_angle")
 
-    style_perf = hook_style_performance(14, channel_id=channel_id)
+    style_perf = _trusted_performance(hook_style_performance(14, channel_id=channel_id))
     if style_perf:
         style_baseline, style_evidence = _confidence_weighted_qualities(style_perf)
         style_qualities = {
@@ -1054,7 +1180,7 @@ def _learn_channel(channel_id):
             best_style = max(style_qualities, key=lambda style: style_qualities[style])
             style_sample_total = sum(item["n"] for item in style_evidence.values())
             _upsert(
-                channel_id, "strategy", "hook_style_weights", adjusted_styles,
+                channel_id, "strategy", "hook_style_weights", _metric_envelope({"weights": adjusted_styles}, style_sample_total),
                 max(style_qualities.values()), style_sample_total,
                 _sample_confidence(style_sample_total),
                 "baseline=%.3f best hook style=%s" % (style_baseline, best_style),
@@ -1071,7 +1197,12 @@ def _learn_channel(channel_id):
         log.warning("s12: format learning skipped for %s: %s", channel_id, exc)
     learned += int(formats.get("written", 0))
 
-    channel_metrics = [m for m in recent_metrics(14) if m.channel_id == channel_id]
+    candidates = [m for m in recent_metrics(14) if m.channel_id == channel_id and metric_trust(m)]
+    material_counts: dict[tuple[str, str], int] = defaultdict(int)
+    for metric in candidates:
+        material_counts[(metric.platform, metric.material_key)] += 1
+    channel_metrics = [metric for metric in candidates
+                       if material_counts[(metric.platform, metric.material_key)] == 1]
     buckets = defaultdict(list)
     qualified_scores = []
     for metric in channel_metrics:
@@ -1098,6 +1229,7 @@ def _learn_channel(channel_id):
                 "quality": score,
                 "observed_quality": round(observed, 4),
                 "baseline": round(slot_baseline, 4),
+                "_metric_provenance": _metric_envelope({}, len(values))["_metric_provenance"],
             },
             score, len(values), _sample_confidence(len(values)),
             "slot %d: learned=%.3f observed=%.3f baseline=%.3f n=%d"

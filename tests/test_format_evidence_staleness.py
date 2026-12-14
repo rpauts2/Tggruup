@@ -27,11 +27,13 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import delete, select
+from sqlalchemy import create_engine, delete, select
+from sqlalchemy.orm import sessionmaker
 
 from tgfarm.config import Persona
 from tgfarm.core.schemas import Cluster, ItemScored
-from tgfarm.db.models import Channel, LearningMemory, Post, PostStat
+from tgfarm.db import session as session_mod
+from tgfarm.db.models import Base, Channel, CrosspostLog, LearningMemory, Post, PostStat
 from tgfarm.db.session import session_scope
 from tgfarm.s4_generation import durable_format_preference, format_plan_for
 from tgfarm.s8_analytics import formats as formats_module
@@ -41,8 +43,9 @@ from tgfarm.s12_learning import best_format_lesson, learn_format_lessons, lesson
 RU = Persona(id="ru", title="Канал", niche="business", min_chars=150, max_chars=700)
 TOPIC = "ЦБ сохранил ставку на уровне 19%"
 
-#: The report rows the panel and `/api/metrics/formats` have always published.
+#: Keep the original report keys and assert the additive provenance keys exactly.
 LEGACY_ROW_KEYS = {"format", "published", "measured", "avg_engagement", "reliable", "n"}
+PROVENANCE_ROW_KEYS = {"trusted_measured", "legacy_measured", "invalid_snapshots", "provenance"}
 LEGACY_REPORT_KEYS = {
     "window_days", "since", "platform", "formats",
     "measured_total", "published_total", "min_sample",
@@ -65,14 +68,18 @@ _seeded_keys: list[str] = []
 
 
 def _unique(platform: str) -> str:
-    """A platform name nobody else's fixture writes to (the suite shares one DB)."""
-    return f"{platform}_{uuid4().hex[:8]}".lower()[:32]
+    """Use supported identities; this module has its own database per test."""
+    return platform if platform in {"telegram", "dzen", "vk"} else "telegram"
 
 
 @pytest.fixture(autouse=True)
-def _clean_and_pin_threshold(monkeypatch):
-    """Throwaway rows, and a threshold that no local `.env` can move."""
+def _clean_and_pin_threshold(monkeypatch, tmp_path):
+    """Isolated database, and a threshold that no local `.env` can move."""
     monkeypatch.setattr(formats_module, "_configured_stale_after_days", lambda: STALE_AFTER_DAYS)
+    engine = create_engine(f"sqlite:///{(tmp_path / 'staleness.db').as_posix()}")
+    Base.metadata.create_all(engine)
+    monkeypatch.setattr(session_mod, "_engine", engine)
+    monkeypatch.setattr(session_mod, "_SessionFactory", sessionmaker(bind=engine, expire_on_commit=False))
     yield
     with session_scope() as session:
         session.execute(delete(LearningMemory).where(LearningMemory.key.in_(_seeded_keys)))
@@ -88,6 +95,7 @@ def _clean_and_pin_threshold(monkeypatch):
         session.execute(delete(Channel).where(Channel.id.in_(_seeded_channels)))
     _seeded_channels.clear()
     _seeded_keys.clear()
+    engine.dispose()
 
 
 def _channel(platform: str) -> str:
@@ -124,14 +132,30 @@ def _publish(
         )
         session.add(post)
         session.flush()
+        platform = session.get(Channel, channel_id).platform
+        post.tg_chat_id = -100901 if platform == "telegram" else None
+        post.tg_message_id = post.id if platform == "telegram" else None
+        material = (
+            f"tg:-100901:{post.id}" if platform == "telegram" else
+            f"https://vk.com/wall-901_{post.id}" if platform == "vk" else
+            f"https://dzen.ru/a/article_{post.id}"
+        )
+        url = f"https://t.me/c/901/{post.id}" if platform == "telegram" else material
+        session.add(CrosspostLog(post_public_id=post.public_id, platform=platform,
+                                 status="posted", url=url, remote_id=str(post.id)))
         if engagement is not None:
+            observed = datetime.now(UTC) - timedelta(days=collected_days_ago)
             session.add(
                 PostStat(
                     post_id=post.id,
+                    platform=platform, material_key=material,
+                    collector={"telegram": "tg_mtproto_v1", "vk": "vk_wall_v1",
+                               "dzen": "dzen_studio_v1"}[platform],
+                    observed_day=observed.date().isoformat(),
                     reactions=engagement,
                     comments=0,
                     forwards=0,
-                    collected_at=datetime.now(UTC) - timedelta(days=collected_days_ago),
+                    collected_at=observed,
                 )
             )
 
@@ -482,7 +506,7 @@ def test_formats_endpoint_rows_keep_their_published_keys():
     assert set(body) >= LEGACY_REPORT_KEYS
     assert set(body) >= NEW_REPORT_KEYS
     for row in body["formats"].values():
-        assert set(row) == LEGACY_ROW_KEYS
+        assert set(row) == LEGACY_ROW_KEYS | PROVENANCE_ROW_KEYS
 
 
 def test_report_rows_are_the_legacy_shape_even_for_dead_evidence():
@@ -494,7 +518,7 @@ def test_report_rows_are_the_legacy_shape_even_for_dead_evidence():
     report = formats_module.format_performance(WINDOW_DAYS, platform=platform)
 
     assert set(report) >= LEGACY_REPORT_KEYS
-    assert set(report["formats"]["digest"]) == LEGACY_ROW_KEYS
+    assert set(report["formats"]["digest"]) == LEGACY_ROW_KEYS | PROVENANCE_ROW_KEYS
     assert report["formats"]["digest"] == {
         "format": "digest",
         "published": 2,
@@ -502,6 +526,10 @@ def test_report_rows_are_the_legacy_shape_even_for_dead_evidence():
         "avg_engagement": 7.0,
         "reliable": False,
         "n": 1,
+        "trusted_measured": 1,
+        "legacy_measured": 0,
+        "invalid_snapshots": 0,
+        "provenance": "metric-provenance-v1",
     }
 
 
@@ -608,11 +636,11 @@ def test_dead_measurements_cannot_top_up_a_lessons_sample():
     assert "опирается на 2 измерений" in preference["detail"]
 
 
-def test_a_lesson_that_declares_nothing_keeps_its_old_rights():
-    """Rows written before this wave have no marker, and must not change today.
+def test_provenance_bound_lesson_without_freshness_marker_keeps_its_rights():
+    """Freshness metadata is separate from the required metric provenance.
 
-    The next learning cycle rewrites them with the marker, so the gate closes on
-    its own without editing stored memory behind the operator's back.
+    Remove only the older freshness fields; this lesson still comes from known
+    bound observations and keeps the new provenance marker written by S12.
     """
     platform = _unique("threads")
     channel = _channel(platform)

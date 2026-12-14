@@ -48,6 +48,7 @@ def _seed_channel_and_post() -> tuple[str, int, int]:
             status="published",
             published_at=datetime.now(UTC),
             tg_message_id=message_id,
+            tg_chat_id=chat_id,
         )
         session.add(post)
         session.flush()
@@ -173,21 +174,24 @@ class _MessageClient:
 
 
 def test_fetch_post_stats_reads_old_requested_ids_and_omits_a_deleted_message(monkeypatch):
+    from telethon.tl.types import PeerChannel
+
     client = _MessageClient()
+    client.old_post.peer_id = PeerChannel(channel_id=123456789)
 
     async def connect():
         return client
 
     monkeypatch.setattr(tguser, "connect", connect)
 
-    stats = asyncio.run(tguser.fetch_post_stats([(-100123456789, 1), (-100123456789, 2)]))
+    stats = asyncio.run(tguser.fetch_post_stats([(-1000123456789, 1), (-1000123456789, 2)]))
 
     assert stats == {
-        (-100123456789, 1): {
+        (-1000123456789, 1): {
             "views": 611, "forwards": 3, "reactions": 12, "has_media": False,
         }
     }
-    assert client.lookups == [(-100123456789, [1, 2])]
+    assert client.lookups == [(-1000123456789, [1, 2])]
 
 
 def test_collection_reports_missing_requested_posts_without_inventing_snapshots(monkeypatch):

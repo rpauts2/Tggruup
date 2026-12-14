@@ -277,8 +277,8 @@ def start_server(port: int | None = None, with_scheduler: bool = True) -> Runnin
     listener = _bind_desktop_socket(data_root, preferred_port)
     port = int(listener.getsockname()[1])
 
-    # The token is generated once and handed straight to the page in the URL, so
-    # a desktop install never has to read a secret off disk.
+    # The dashboard response injects its bootstrap credential and media cookie;
+    # navigation URLs must never carry the standing admin token.
     token = ensure_token()
 
     config = uvicorn.Config(
@@ -592,7 +592,7 @@ class DesktopApp:
         if self.server is not None:
             import webbrowser
 
-            webbrowser.open(f"{self.server.url}?token={self.server.token}")
+            webbrowser.open(self.server.url)
 
     def _menu_doctor(self) -> None:
         from tgfarm.diagnostics import run_doctor, summary
@@ -694,7 +694,7 @@ class DesktopApp:
         self.server = start_server(port=self.port, with_scheduler=self.with_scheduler)
         self.port = self.server.port
         threading.Thread(target=self._supervise, name="tgfarm-supervisor", daemon=True).start()
-        url = f"{self.server.url}?token={self.server.token}"
+        url = self.server.url
 
         self.window = webview.create_window(
             APP_NAME,

@@ -833,7 +833,9 @@ def test_crosspost_reconciliation_requires_unknown_state():
         )
         session.add(CrosspostClaim(post_public_id=public_id, platform="vk"))
 
-    confirmed = _reconcile_crosspost_outcome(public_id, "vk", "confirm_posted")
+    confirmed = _reconcile_crosspost_outcome(
+        public_id, "vk", "confirm_posted", publication_url="https://vk.com/wall-1_17",
+    )
     assert confirmed["ok"] is True
     assert confirmed["status"] == "posted"
     assert confirmed["post_id"] == post_id
@@ -879,7 +881,9 @@ def test_crosspost_reconciliation_rejects_recent_claim_and_recovers_stale_claim(
             )
 
     recent = _reconcile_crosspost_outcome(ids[0][0], "vk", "confirm_posted")
-    stale = _reconcile_crosspost_outcome(ids[1][0], "vk", "confirm_posted")
+    stale = _reconcile_crosspost_outcome(
+        ids[1][0], "vk", "confirm_posted", publication_url="https://vk.com/wall-1_17",
+    )
     assert recent["error"] == "still_in_flight"
     assert stale["ok"] is True and stale["status"] == "posted"
 
@@ -1242,26 +1246,56 @@ def test_cli_publish_is_scoped_and_rejects_published_posts(monkeypatch):
     assert calls == [(1, ["cli_publish_ready"])]
 
 
-def test_reconcile_publish_outcomes_require_explicit_unknown_state():
+@pytest.fixture()
+def reconcile_publish_rows():
+    """Own these material-proof fixtures; never lend them to metrics collectors."""
+    from uuid import uuid4
+
+    from tgfarm.db.models import Channel, CrosspostClaim, CrosspostLog, Post
+    from tgfarm.db.session import session_scope
+
+    suffix = uuid4().hex[:10]
+    channel_id = "reconcile_test_" + suffix
+    confirm_id, retry_id = "reconcile_confirm_" + suffix, "reconcile_retry_" + suffix
+    try:
+        yield channel_id, confirm_id, retry_id
+    finally:
+        with session_scope() as session:
+            for model in (CrosspostClaim, CrosspostLog):
+                session.query(model).filter(
+                    model.post_public_id.in_((confirm_id, retry_id)),
+                ).delete(synchronize_session=False)
+            session.query(Post).filter(
+                Post.public_id.in_((confirm_id, retry_id)),
+            ).delete(synchronize_session=False)
+            session.query(Channel).filter(Channel.id == channel_id).delete(synchronize_session=False)
+
+
+def test_reconcile_publish_outcomes_require_explicit_unknown_state(reconcile_publish_rows):
     from tgfarm.api import _reconcile_publish_outcome
     from tgfarm.db.models import Channel, Post
     from tgfarm.db.session import session_scope
 
+    channel_id, confirm_id, retry_id = reconcile_publish_rows
     with session_scope() as session:
-        session.merge(Channel(id="reconcile_test", title="Reconcile", niche="tech", platform="telegram"))
+        session.add(Channel(
+            id=channel_id, title="Reconcile", niche="tech", platform="telegram",
+            username="testchannel",
+        ))
         session.add_all(
             [
                 Post(
-                    public_id="reconcile_confirm",
-                    channel_id="reconcile_test",
+                    public_id=confirm_id,
+                    channel_id=channel_id,
                     hook="Confirm",
                     body="Body",
                     status="publish_unknown",
+                    tg_message_id=17,
                     publish_error="read timeout",
                 ),
                 Post(
-                    public_id="reconcile_retry",
-                    channel_id="reconcile_test",
+                    public_id=retry_id,
+                    channel_id=channel_id,
                     hook="Retry",
                     body="Body",
                     status="publish_unknown",
@@ -1270,9 +1304,11 @@ def test_reconcile_publish_outcomes_require_explicit_unknown_state():
             ]
         )
 
-    confirmed = _reconcile_publish_outcome("reconcile_confirm", "confirm_published")
-    retried = _reconcile_publish_outcome("reconcile_retry", "retry_after_check")
-    already_resolved = _reconcile_publish_outcome("reconcile_retry", "confirm_published")
+    confirmed = _reconcile_publish_outcome(
+        confirm_id, "confirm_published", publication_url="https://t.me/testchannel/17",
+    )
+    retried = _reconcile_publish_outcome(retry_id, "retry_after_check")
+    already_resolved = _reconcile_publish_outcome(retry_id, "confirm_published")
 
     assert confirmed == {
         "ok": True,
@@ -1283,8 +1319,8 @@ def test_reconcile_publish_outcomes_require_explicit_unknown_state():
     assert already_resolved["ok"] is False and already_resolved["error"] == "not_unknown"
 
     with session_scope() as session:
-        assert session.query(Post).filter_by(public_id="reconcile_confirm").one().status == "published"
-        assert session.query(Post).filter_by(public_id="reconcile_retry").one().status == "scheduled"
+        assert session.query(Post).filter_by(public_id=confirm_id).one().status == "published"
+        assert session.query(Post).filter_by(public_id=retry_id).one().status == "scheduled"
 
 
 @pytest.mark.asyncio

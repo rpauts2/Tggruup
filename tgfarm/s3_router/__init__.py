@@ -248,6 +248,12 @@ def _sample_angle(persona: Persona, rng, performance: dict | None = None) -> str
     quality moves its weight by up to +/-25%, not enough to let a small sample
     erase editorial intent.
     """
+    from tgfarm.s12_learning import metric_provenance_valid
+
+    performance = {key: row for key, row in (performance or {}).items()
+                   if isinstance(row, dict) and metric_provenance_valid(row.get("provenance"))
+                   and isinstance(row.get("n"), int) and not isinstance(row.get("n"), bool)
+                   and row["n"] == row["provenance"]["materials"]}
     weights = {k: max(0.0, float(v)) for k, v in (persona.angle_weights or {"news": 1.0}).items()}
     measured = [
         float(stats.get("quality") or 0.0)

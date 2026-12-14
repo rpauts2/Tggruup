@@ -374,10 +374,20 @@ async def fetch_post_stats(pairs: list[tuple[int, int]]) -> dict[tuple[int, int]
     """
     if not pairs:
         return {}
+    from telethon import utils
+
     async with await connect() as client:
         stats: dict[tuple[int, int], dict] = {}
         by_chat: dict[int, list[int]] = {}
         for chat_id, message_id in pairs:
+            if (
+                isinstance(chat_id, bool)
+                or not isinstance(chat_id, int)
+                or isinstance(message_id, bool)
+                or not isinstance(message_id, int)
+                or message_id <= 0
+            ):
+                continue
             by_chat.setdefault(chat_id, []).append(message_id)
 
         for chat_id, message_ids in by_chat.items():
@@ -395,12 +405,23 @@ async def fetch_post_stats(pairs: list[tuple[int, int]]) -> dict[tuple[int, int]
                     batch = wanted[start : start + 100]
                     messages = await client.get_messages(entity, ids=batch)
                     for message in messages:
-                        if message is None or message.id not in batch:
+                        if message is None:
+                            continue
+                        try:
+                            returned_id = int(message.id)
+                            returned_chat_id = utils.get_peer_id(message.peer_id)
+                        except (AttributeError, TypeError, ValueError):
+                            continue
+                        if (
+                            returned_id <= 0
+                            or returned_id not in batch
+                            or returned_chat_id != chat_id
+                        ):
                             continue
                         reactions = 0
                         if getattr(message, "reactions", None):
                             reactions = sum(r.count for r in message.reactions.results)
-                        stats[(chat_id, message.id)] = {
+                        stats[(chat_id, returned_id)] = {
                             "views": int(getattr(message, "views", 0) or 0),
                             "forwards": int(getattr(message, "forwards", 0) or 0),
                             "reactions": int(reactions),

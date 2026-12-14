@@ -96,8 +96,8 @@ def test_confirming_from_an_empty_row_keeps_the_id_the_journal_has():
     assert confirmed.url == "https://vk.com/wall-1_8712"
 
 
-def test_the_identifier_survives_when_only_one_column_was_ever_learned():
-    """Coalesce per column: an id without a url still beats a row with neither."""
+def test_an_identifier_without_material_url_cannot_confirm():
+    """An observed id is retained, but cannot replace material proof."""
     public_id = _seed_journal(
         [
             {"status": "unknown", "remote_id": "9001"},
@@ -105,11 +105,13 @@ def test_the_identifier_survives_when_only_one_column_was_ever_learned():
         ]
     )
 
-    _reconcile_crosspost_outcome(public_id, "vk", "confirm_posted")
+    result = _reconcile_crosspost_outcome(public_id, "vk", "confirm_posted")
 
     confirmed = _newest(public_id)
-    assert confirmed.remote_id == "9001"
-    assert confirmed.url is None, "nothing was ever learned about the url; invent none"
+    assert result == {"ok": False, "error": "material_evidence_required"}
+    assert confirmed.status == "publishing"
+    assert len(_posted_rows(public_id)) == 2
+    assert _posted_rows(public_id)[0].remote_id == "9001"
 
 
 def test_the_newest_known_value_wins_for_each_column_separately():
@@ -134,16 +136,19 @@ def test_a_genuinely_new_id_still_updates():
     overruled by some older row for the same pair."""
     public_id = _seed_journal(
         [
-            {"status": "posted", "remote_id": "stale-1", "url": "https://vk.com/stale-1"},
-            {"status": "unknown", "remote_id": "fresh-2", "url": "https://vk.com/fresh-2"},
+            {"status": "posted", "remote_id": "111", "url": "https://vk.com/wall-1_111"},
+            {"status": "unknown", "remote_id": "222", "url": "https://vk.com/wall-1_222"},
         ]
     )
 
-    _reconcile_crosspost_outcome(public_id, "vk", "confirm_posted")
+    result = _reconcile_crosspost_outcome(public_id, "vk", "confirm_posted")
 
     confirmed = _newest(public_id)
-    assert confirmed.remote_id == "fresh-2"
-    assert confirmed.url == "https://vk.com/fresh-2"
+    assert result == {"ok": False, "error": "material_identity_conflict"}
+    assert confirmed.status == "unknown"
+    assert confirmed.remote_id == "222"
+    assert confirmed.url == "https://vk.com/wall-1_222"
+    assert len(_posted_rows(public_id)) == 2
 
 
 def test_the_history_that_held_the_id_is_left_exactly_as_it_was():
@@ -163,16 +168,19 @@ def test_the_history_that_held_the_id_is_left_exactly_as_it_was():
     assert before[1].remote_id is None
 
 
-def test_a_confirmation_with_nothing_to_carry_still_confirms():
-    """No id anywhere: the row is written with NULLs, never with a fabricated key."""
+def test_a_confirmation_with_nothing_to_carry_is_refused():
+    """No evidence: retain the unknown journal, without inventing a key."""
     public_id = _seed_journal([{"status": "unknown"}])
 
-    assert _reconcile_crosspost_outcome(public_id, "vk", "confirm_posted")["ok"] is True
+    assert _reconcile_crosspost_outcome(public_id, "vk", "confirm_posted") == {
+        "ok": False, "error": "material_evidence_required",
+    }
 
     confirmed = _newest(public_id)
-    assert confirmed.status == "posted"
+    assert confirmed.status == "unknown"
     assert confirmed.remote_id is None
     assert confirmed.url is None
+    assert len(_posted_rows(public_id)) == 1
 
 
 def test_a_dry_run_placeholder_is_not_an_identifier():
@@ -186,12 +194,15 @@ def test_a_dry_run_placeholder_is_not_an_identifier():
         ]
     )
 
-    _reconcile_crosspost_outcome(public_id, "vk", "confirm_posted")
+    assert _reconcile_crosspost_outcome(public_id, "vk", "confirm_posted") == {
+        "ok": False, "error": "material_evidence_required",
+    }
 
     confirmed = _newest(public_id)
-    assert confirmed.status == "posted"
+    assert confirmed.status == "publishing"
     assert confirmed.remote_id is None
     assert confirmed.url is None
+    assert len(_posted_rows(public_id)) == 2
 
 
 @pytest.mark.parametrize(

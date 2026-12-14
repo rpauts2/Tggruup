@@ -279,7 +279,8 @@ def _fake_s8(monkeypatch) -> None:
     from tgfarm import s12_learning
 
     perf = {
-        angle: {"n": 8, "er": 0.04, "ctr": 0.1, "quality": 0.5 + index / 10}
+        angle: {"n": 8, "er": 0.04, "ctr": 0.1, "quality": 0.5 + index / 10,
+                "provenance": {"version": "metric-provenance-v1", "cohort": "trusted_primary", "materials": 8}}
         for index, angle in enumerate(
             ("news", "analysis", "checklist", "why_it_matters", "history")
         )

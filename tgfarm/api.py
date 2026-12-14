@@ -14,6 +14,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, TypeVar
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
@@ -50,13 +51,14 @@ from tgfarm.db.models import (
     OperatorLog,
     PipelineRun,
     Post,
-    PostStat,
     RedditMetricSnapshot,
     RawItem,
     Source,
 )
 from tgfarm.db.session import session_scope
 from tgfarm.editorial_plan import plan_provenance, resolve_plan_labels
+from tgfarm.s8_analytics import post_metric_cohorts
+from tgfarm.s8_analytics.measurement_provenance import PROVENANCE_VERSION
 
 log = get_logger(__name__)
 
@@ -81,6 +83,7 @@ class RejectRequest(BaseModel):
 class PublishReconcileRequest(BaseModel):
     action: Literal["confirm_published", "retry_after_check"]
     confirm_not_published: bool = False
+    publication_url: str | None = Field(default=None, max_length=2048)
 
 
 class FailedRequeueRequest(BaseModel):
@@ -97,6 +100,7 @@ class FailedRequeueRequest(BaseModel):
 class CrosspostReconcileRequest(BaseModel):
     action: Literal["confirm_posted", "retry_after_check"]
     confirm_not_published: bool = False
+    publication_url: str | None = Field(default=None, max_length=2048)
 
 
 class PlatformToggleRequest(BaseModel):
@@ -232,6 +236,18 @@ def _status_payload() -> dict:
         avg_er = session.execute(
             select(func.avg(ChannelStat.err)).select_from(ChannelStat)
         ).scalar_one()
+        cache_rows, cache_measured = session.execute(
+            select(func.count(ChannelStat.id), func.count(ChannelStat.err))
+        ).one()
+        measured_posts = session.execute(
+            select(Post).where(Post.status == "published")
+        ).scalars().all()
+        cohorts = post_metric_cohorts(session, measured_posts)
+        trusted = [cohort.trusted for cohort in cohorts.values() if cohort.trusted is not None]
+        rates = [
+            (stat.reactions + stat.comments + stat.forwards) / stat.views
+            for stat in trusted if stat.views > 0
+        ]
 
     base["kpis"] = {
         "sources": base.get("sources", 0),
@@ -251,6 +267,17 @@ def _status_payload() -> dict:
         # panel prints «нет отчёта».
         "reject_rate": round(by_status.get("rejected", 0) / total_posts, 3) if total_posts else None,
         "avg_er": round(float(avg_er), 4) if avg_er is not None else None,
+        "avg_er_provenance": {
+            "status": "unknown", "evidence": "UNKNOWN", "source": "channel_stats",
+            "rows": int(cache_rows), "measured_rows": int(cache_measured),
+        },
+        "trusted_avg_er": round(sum(rates) / len(rates), 4) if rates else None,
+        "trusted_avg_er_provenance": {
+            "version": PROVENANCE_VERSION,
+            "status": "known" if trusted else "missing",
+            "evidence": "CODE_VERIFIED" if trusted else "UNKNOWN",
+            "measured_posts": len(trusted), "rate_posts": len(rates),
+        },
         "covers": int(covers),
         "videos": int(videos),
         "crossposts": int(crossposts),
@@ -484,12 +511,50 @@ def _sources() -> list[dict]:
         ]
 
 
+def _post_metric_snapshot(session, row: Post, cohort: Any = None) -> tuple[Any, dict]:
+    """One selector for API displays; historical compatibility remains UNKNOWN."""
+    if cohort is None:
+        cohort = post_metric_cohorts(session, [row])[row.id]
+    stat = cohort.display
+    if cohort.trusted is not None:
+        status = "known"
+    elif cohort.conflict:
+        status = "conflict"
+    elif cohort.invalid_count:
+        status = "invalid"
+    elif cohort.legacy is not None:
+        status = "legacy"
+    else:
+        status = "missing"
+    known = cohort.trusted is not None
+    collected_at = stat.collected_at if stat is not None else None
+    if collected_at is not None:
+        collected_at = (
+            collected_at.replace(tzinfo=UTC) if collected_at.tzinfo is None
+            else collected_at.astimezone(UTC)
+        )
+    return stat, {
+        "version": PROVENANCE_VERSION, "status": status,
+        "evidence": "CODE_VERIFIED" if known else "UNKNOWN",
+        # Legacy counters never acquire a platform/material from today's Post
+        # or Channel. These describe the selected snapshot's stored origin only.
+        "platform": stat.platform if known else None,
+        "material_key": stat.material_key if known else None,
+        "collector": stat.collector if known else None,
+        "observed_day": stat.observed_day if known else None,
+        "collected_at": collected_at.isoformat() if collected_at is not None else None,
+        "known_rows": cohort.known_count, "legacy_rows": cohort.legacy_count,
+        "invalid_rows": cohort.invalid_count,
+    }
+
+
 def _post_view(
     session,
     row: Post,
     *,
     detail: bool,
     plan_labels: dict[int, str] | None = None,
+    metric_cohort: Any = None,
 ) -> dict:
     """Shared projection for the list and the detail endpoints.
 
@@ -504,12 +569,7 @@ def _post_view(
         .where(Media.post_id == row.id)
         .order_by(Media.created_at.asc())
     ).scalars().all()
-    stat = session.execute(
-        select(PostStat)
-        .where(PostStat.post_id == row.id)
-        .order_by(PostStat.collected_at.desc())
-        .limit(1)
-    ).scalar_one_or_none()
+    stat, metric_provenance = _post_metric_snapshot(session, row, metric_cohort)
 
     er = 0.0
     if stat and stat.views:
@@ -572,6 +632,7 @@ def _post_view(
         "impressions": stat.impressions if stat else 0,
         "opens": stat.opens if stat else 0,
         "views": stat.views if stat else 0,
+        "metric_provenance": metric_provenance,
         "tg_message_id": row.tg_message_id,
         "edited_at": row.edited_at,
     }
@@ -642,7 +703,11 @@ def _posts(
         # One bounded read for the provenance of the whole window: only rows that
         # name an entry cost anything, and today no row on the live base does.
         labels = resolve_plan_labels(session, (r.plan_entry_id for r in rows))
-        return [_post_view(session, r, detail=False, plan_labels=labels) for r in rows]
+        cohorts = post_metric_cohorts(session, rows)
+        return [
+            _post_view(session, row, detail=False, plan_labels=labels, metric_cohort=cohorts[row.id])
+            for row in rows
+        ]
 
 
 def _post_detail(public_id: str) -> dict:
@@ -662,7 +727,6 @@ def _post_trace(public_id: str) -> dict:
     from logs means reading three tables by hand. This assembles the answer.
     """
     from tgfarm.db.models import Media as MediaRow
-    from tgfarm.db.models import PostStat
 
     with session_scope() as session:
         row = session.execute(
@@ -717,12 +781,7 @@ def _post_trace(public_id: str) -> dict:
         media = session.execute(
             select(MediaRow).where(MediaRow.post_id == row.id)
         ).scalars().all()
-        stat = session.execute(
-            select(PostStat)
-            .where(PostStat.post_id == row.id)
-            .order_by(PostStat.collected_at.desc())
-            .limit(1)
-        ).scalar_one_or_none()
+        stat, metric_provenance = _post_metric_snapshot(session, row)
 
     events.sort(key=lambda item: item["at"] or "")
     return {
@@ -730,6 +789,7 @@ def _post_trace(public_id: str) -> dict:
         "status": row.status,
         "events": events,
         "media": len(media),
+        "metric_provenance": metric_provenance,
         "stats": {
             "views": stat.views if stat else 0,
             "impressions": stat.impressions if stat else 0,
@@ -957,7 +1017,9 @@ def _preview_post(post_public_id: str) -> dict:
             select(Post).where(Post.public_id == post_public_id)
         ).scalar_one_or_none()
         cover = None
+        metric_provenance = None
         if row is not None:
+            _stat, metric_provenance = _post_metric_snapshot(session, row)
             media = session.execute(
                 select(Media)
                 .where(Media.post_id == row.id)
@@ -978,6 +1040,7 @@ def _preview_post(post_public_id: str) -> dict:
         "platform": platform,
         "disclaimer": persona.disclaimer if persona else None,
         "preview": _telegram_html(text),
+        "metric_provenance": metric_provenance,
     }
 
 
@@ -1966,10 +2029,113 @@ def _journal_identity(
     return remote_id, url
 
 
+def _reconciliation_material(
+    session, post: Post, platform: str, publication_url: str | None,
+) -> tuple[dict | None, str | None]:
+    """Bind one normalized URL to observed identities before a confirmation writes.
+
+    This is operator-supplied structural evidence, not a live remote lookup.
+    Unlike the display-oriented legacy identity reader, this never coalesces an
+    id from one material with a URL from another. Opaque platforms need their
+    own binding contract; a plausible host alone cannot resolve an unknown send.
+    """
+    from tgfarm.s7_publish import _verified_material_url, _verified_telegram_permalink
+
+    if platform not in {"telegram", "vk", "dzen"}:
+        return None, "unsupported_material_proof"
+    rows = list(session.execute(
+        select(CrosspostLog).where(
+            CrosspostLog.post_public_id == post.public_id,
+            CrosspostLog.platform == platform,
+            CrosspostLog.status != JOURNAL_STATUS_DRY_RUN,
+        ).order_by(CrosspostLog.id.desc())
+    ).scalars())
+    observed = {str(row.remote_id).strip() for row in rows if str(row.remote_id or "").strip()}
+    channel = session.get(Channel, post.channel_id)
+    if platform == "telegram":
+        if channel and channel.platform == "telegram" and post.tg_message_id is not None:
+            observed.add(str(post.tg_message_id))
+        if not observed:
+            return None, "material_evidence_required"
+        if any(re.fullmatch(r"[1-9][0-9]*", value) is None for value in observed):
+            return None, "material_identity_conflict"
+        observed = {str(int(value)) for value in observed}
+    if len(observed) > 1:
+        return None, "material_identity_conflict"
+    known_id = next(iter(observed), None)
+
+    def normalize(value):
+        if platform == "telegram":
+            return _verified_telegram_permalink(value, known_id)
+        return _verified_material_url(platform, value)
+
+    journal_urls = set()
+    for row in rows:
+        if not str(row.url or "").strip():
+            continue
+        normalized = normalize(row.url)
+        if normalized is None:
+            if platform == "telegram":
+                match = re.search(r"/([1-9][0-9]*)$", str(row.url).strip())
+                if match and _verified_telegram_permalink(row.url, match.group(1)):
+                    return None, "material_identity_conflict"
+            # An unverified editor/location URL is not fallback evidence.
+            continue
+        journal_urls.add(normalized)
+    if len(journal_urls) > 1:
+        return None, "material_identity_conflict"
+    if publication_url is not None and publication_url.strip():
+        normalized = normalize(publication_url)
+        if normalized is None:
+            # A valid Telegram permalink with the wrong observed id is a conflict.
+            if platform == "telegram":
+                match = re.search(r"/([1-9][0-9]*)$", publication_url.strip())
+                if match and _verified_telegram_permalink(publication_url, match.group(1)):
+                    return None, "material_identity_conflict"
+            return None, "material_evidence_required"
+        if journal_urls and normalized not in journal_urls:
+            return None, "material_identity_conflict"
+    else:
+        normalized = next(iter(journal_urls), None)
+    if normalized is None:
+        return None, "material_evidence_required"
+
+    path = urlsplit(normalized).path
+    if platform == "telegram":
+        # Either public username or private channel permalink may identify the
+        # known destination; one cannot validate the other's spelling.
+        if path.startswith("/c/"):
+            chat_id = channel.tg_chat_id if channel else None
+            if chat_id is None:
+                return None, "material_evidence_required"
+            if -1_997_852_516_352 <= int(chat_id) <= -1_000_000_000_001:
+                expected = str(-int(chat_id) - 1_000_000_000_000)
+                if path.split("/")[2] != expected:
+                    return None, "material_identity_conflict"
+            elif chat_id is not None:
+                return None, "material_identity_conflict"
+        else:
+            username = str(channel.username or "").lstrip("@") if channel else ""
+            if not username:
+                return None, "material_evidence_required"
+            if path.split("/")[1].lower() != username.lower():
+                return None, "material_identity_conflict"
+        material_id = known_id
+    elif platform == "vk":
+        material_id = path.rsplit("_", 1)[1]
+    else:
+        material_id = path.rsplit("/", 1)[1]
+    if known_id is not None and material_id != known_id:
+        return None, "material_identity_conflict"
+    return {"remote_id": material_id, "url": normalized}, None
+
+
 def _reconcile_crosspost_outcome(
     post_public_id: str,
     platform: str,
     action: str,
+    *,
+    publication_url: str | None = None,
 ) -> dict:
     """Resolve a crosspost whose remote outcome could not be confirmed."""
     from tgfarm.db.models import CrosspostClaim
@@ -2022,6 +2188,12 @@ def _reconcile_crosspost_outcome(
         if action not in {"confirm_posted", "retry_after_check"}:
             return {"ok": False, "error": "invalid_action"}
 
+        material = None
+        if action == "confirm_posted":
+            material, error = _reconciliation_material(session, post, platform, publication_url)
+            if error:
+                return {"ok": False, "error": error}
+
         # Reconciliation is the only path that releases an ambiguous/stale claim.
         session.query(CrosspostClaim).filter_by(
             post_public_id=post_public_id, platform=platform
@@ -2029,19 +2201,14 @@ def _reconcile_crosspost_outcome(
 
         attempt = latest.attempt
         if action == "confirm_posted":
-            # Completing the confirmation from the journal rather than from the
-            # row answered from is what keeps a stored non-NULL from being
-            # replaced by a NULL: this new row is the newest `posted` one, so it
-            # is the row the post detail and the matchers read next.
-            known_remote_id, known_url = _journal_identity(session, post_public_id, platform)
             session.add(
                 CrosspostLog(
                     post_public_id=post_public_id,
                     platform=platform,
                     status=JOURNAL_STATUS_POSTED,
-                    remote_id=known_remote_id,
-                    url=known_url,
-                    error="confirmed by operator; destination ID may be unavailable",
+                    remote_id=material["remote_id"],
+                    url=material["url"],
+                    error="material URL confirmed by operator",
                     attempt=attempt,
                 )
             )
@@ -2182,7 +2349,9 @@ def _blocked_publish_now_ids(public_ids: list[str]) -> list[dict]:
     return blocked
 
 
-def _reconcile_publish_outcome(public_id: str, action: str) -> dict:
+def _reconcile_publish_outcome(
+    public_id: str, action: str, *, publication_url: str | None = None,
+) -> dict:
     """Resolve a publish whose remote outcome could not be confirmed.
 
     Retrying is only enabled after the operator has checked the destination.
@@ -2198,6 +2367,23 @@ def _reconcile_publish_outcome(public_id: str, action: str) -> dict:
             return {"ok": False, "error": "not_unknown", "status": row.status}
 
         if action == "confirm_published":
+            from tgfarm.db.models import CrosspostClaim
+
+            channel = session.get(Channel, row.channel_id)
+            platform = str(channel.platform or "").lower() if channel else ""
+            material, error = _reconciliation_material(session, row, platform, publication_url)
+            if error:
+                return {"ok": False, "error": error}
+            session.add(CrosspostLog(
+                post_public_id=public_id, platform=platform, status=JOURNAL_STATUS_POSTED,
+                remote_id=material["remote_id"], url=material["url"],
+                error="material URL confirmed by operator",
+            ))
+            session.query(CrosspostClaim).filter_by(
+                post_public_id=public_id, platform=platform,
+            ).delete(synchronize_session=False)
+            if platform == "telegram":
+                row.tg_message_id = int(material["remote_id"])
             row.status = "published"
             row.published_at = datetime.now(UTC)
             row.publish_error = None
@@ -6192,7 +6378,10 @@ def create_app(with_scheduler: bool = False) -> FastAPI:
                     409,
                     "Площадка не настроена. Исправь подключение и проверь авторизацию перед повтором.",
                 )
-        result = await io(_reconcile_crosspost_outcome, post_public_id, platform, request.action)
+        result = await io(
+            _reconcile_crosspost_outcome, post_public_id, platform, request.action,
+            publication_url=request.publication_url,
+        )
         if result.get("error") == "not_found":
             raise HTTPException(404, "post not found")
         if result.get("error") == "still_in_flight":
@@ -6335,7 +6524,10 @@ def create_app(with_scheduler: bool = False) -> FastAPI:
                 400,
                 "Для повтора нужно подтвердить, что вы проверили площадку и поста там нет.",
             )
-        result = await io(_reconcile_publish_outcome, post_public_id, request.action)
+        result = await io(
+            _reconcile_publish_outcome, post_public_id, request.action,
+            publication_url=request.publication_url,
+        )
         if result.get("error") == "not_found":
             raise HTTPException(404, "post not found")
         if result.get("error") == "not_unknown":

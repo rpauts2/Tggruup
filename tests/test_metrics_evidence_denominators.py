@@ -28,9 +28,11 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import delete, select
+from sqlalchemy import create_engine, delete, select
+from sqlalchemy.orm import sessionmaker
 
-from tgfarm.db.models import Channel, CrosspostLog, Post, PostStat
+from tgfarm.db import session as session_module
+from tgfarm.db.models import Base, Channel, CrosspostLog, Post, PostStat
 from tgfarm.db.session import session_scope
 from tgfarm.s8_analytics import coverage as coverage_module
 from tgfarm.s8_analytics import formats as formats_module
@@ -46,6 +48,7 @@ from tgfarm.s8_analytics.formats import (
     format_performance,
     planner_history,
 )
+from tgfarm.s8_analytics.measurement_provenance import PROVENANCE_VERSION, classify_snapshot
 
 NOW = datetime(2026, 11, 5, 12, 0, tzinfo=UTC)
 WINDOW_DAYS = 30
@@ -186,6 +189,41 @@ def _platform_of(channel_id: str) -> str:
         return str(
             session.execute(select(Channel.platform).where(Channel.id == channel_id)).scalar_one()
         )
+
+
+def _mark_known(public_id: str) -> None:
+    """Give a supported positive fixture its observed material and receipt pair."""
+    with session_scope() as session:
+        post = session.execute(select(Post).where(Post.public_id == public_id)).scalar_one()
+        platform = session.get(Channel, post.channel_id).platform
+        receipt = session.execute(select(CrosspostLog).where(
+            CrosspostLog.post_public_id == public_id,
+            CrosspostLog.platform == platform,
+            CrosspostLog.status == "posted",
+        )).scalar_one()
+        if platform == "telegram":
+            assert formats_module._verified_material_url(
+                platform, receipt.url, message_id=post.tg_message_id,
+            ) is not None
+            # Private permalinks name the numeric channel. Public username links
+            # use a distinct persisted chat per fixture without global collisions.
+            post.tg_chat_id = (
+                -100123456789 if receipt.url == "https://t.me/c/123456789/105"
+                else -(1005000000000 + post.id)
+            )
+            material = f"tg:{post.tg_chat_id}:{post.tg_message_id}"
+        else:
+            material = formats_module._verified_material_url(platform, receipt.url)
+            assert material is not None
+        stat = session.execute(select(PostStat).where(PostStat.post_id == post.id)).scalar_one()
+        stat.platform = platform
+        stat.material_key = material
+        stat.collector = {
+            "telegram": "tg_mtproto_v1", "dzen": "dzen_studio_v1", "vk": "vk_wall_v1",
+        }[platform]
+        stat.observed_day = stat.collected_at.date().isoformat()
+        session.flush()
+        assert classify_snapshot(stat).kind == "known"
 
 
 def _report(platform: str | None = None) -> dict:
@@ -348,15 +386,34 @@ def test_material_url_evidence_agrees_in_formats_planner_and_coverage(platform, 
             CrosspostLog.post_public_id == public_id,
         )).scalar_one()
         journal.url = url
+    if confirmed:
+        _mark_known(public_id)
 
     report = _report(platform)
     publication = _publication(report, fmt)
+    display = report["formats"][fmt]
+    assert (display["measured"], display["trusted_measured"], display["legacy_measured"],
+            display["invalid_snapshots"], display["provenance"]) == (
+        1, int(confirmed), int(not confirmed), 0,
+        PROVENANCE_VERSION if confirmed else "UNKNOWN",
+    )
     assert publication["published_evidenced"] == int(confirmed)
     assert publication["published_unevidenced"] == int(not confirmed)
     assert publication["sample_size"] == int(confirmed)
     assert publication["avg_engagement"] == (11.0 if confirmed else None)
     history = planner_history(platform=platform, days=WINDOW_DAYS, now=NOW)[fmt]
     assert history["measured"] == int(confirmed)
+    assert history["sample_size"] == int(confirmed)
+    assert history["provenance"] == (PROVENANCE_VERSION if confirmed else "UNKNOWN")
+    with session_scope() as session:
+        stat = session.execute(select(PostStat).join(Post).where(
+            Post.public_id == public_id,
+        )).scalar_one()
+        assert classify_snapshot(stat).kind == ("known" if confirmed else "legacy")
+        if not confirmed:
+            assert (stat.platform, stat.material_key, stat.collector, stat.observed_day) == (
+                None, None, None, None,
+            )
     delta = _delta(before, _coverage_row(platform))
     assert delta["published_evidenced"] == int(confirmed)
     assert delta["published_unevidenced"] == int(not confirmed)
@@ -388,6 +445,12 @@ def test_unrulled_platform_keeps_the_legacy_numbers_and_names_the_missing_rule()
     assert publication["avg_engagement"] == pytest.approx(8.0)
     assert publication["evidence_status"] == EVIDENCE_UNRULLED
     assert platform not in EVIDENCE_RULES
+    assert (report["formats"][fmt]["trusted_measured"],
+            report["formats"][fmt]["legacy_measured"],
+            report["formats"][fmt]["provenance"]) == (0, 3, "UNKNOWN")
+    history = planner_history(platform, days=WINDOW_DAYS, now=NOW)[fmt]
+    assert (history["measured"], history["sample_size"], history["avg_engagement"],
+            history["reliable"], history["provenance"]) == (0, 0, None, False, "UNKNOWN")
 
 
 def test_publish_unknown_rows_are_named_and_enter_no_denominator():
@@ -450,15 +513,21 @@ def test_planner_history_drops_disproved_publications_and_names_the_drop():
         _publish(channel, fmt, engagement=engagement, tg_message_id=None)
 
     row = planner_history("telegram", days=WINDOW_DAYS, now=NOW)[fmt]
+    display = _report("telegram")
+    assert display["measurement"][fmt]["fresh"] == 3
+    assert (display["formats"][fmt]["trusted_measured"],
+            display["formats"][fmt]["legacy_measured"],
+            display["formats"][fmt]["provenance"]) == (0, 3, "UNKNOWN")
 
-    assert row["fresh_measured"] == 3  # the old live count, still reported
+    assert row["fresh_measured"] == 0  # legacy display measurements cannot steer
     assert row["measured"] == 0  # ... and none of it is evidence
-    assert row["unevidenced_measured"] == 3
+    assert row["unevidenced_measured"] == 0
     assert row["unevidenced_published"] == 3
     assert row["sample_size"] == 0
     assert row["publication_evidence"] == EVIDENCE_NEVER
     assert row["avg_engagement"] is None
     assert row["reliable"] is False
+    assert row["provenance"] == "UNKNOWN"
 
 
 def test_planner_history_is_unchanged_when_every_publication_is_evidenced():
@@ -470,7 +539,8 @@ def test_planner_history_is_unchanged_when_every_publication_is_evidenced():
     channel = _channel("vk")
     fmt = _fmt()
     for engagement in (12, 24, 36):
-        _publish(channel, fmt, engagement=engagement, journal="posted")
+        public_id = _publish(channel, fmt, engagement=engagement, journal="posted")
+        _mark_known(public_id)
 
     report = _report("vk")
     row = planner_history("vk", days=WINDOW_DAYS, now=NOW)[fmt]
@@ -483,23 +553,35 @@ def test_planner_history_is_unchanged_when_every_publication_is_evidenced():
     assert row["unevidenced_measured"] == 0
     assert row["unrulled_published"] == 0
     assert row["publication_evidence"] == EVIDENCE_OK
+    assert (report["formats"][fmt]["trusted_measured"],
+            report["formats"][fmt]["legacy_measured"],
+            report["formats"][fmt]["provenance"]) == (3, 0, PROVENANCE_VERSION)
+    assert row["provenance"] == PROVENANCE_VERSION
 
 
-def test_planner_history_keeps_an_unrulled_platform_exactly_as_it_was():
-    """Regression guard for the platforms this repo has no rule for yet."""
+def test_planner_history_refuses_unsupported_origin_but_keeps_legacy_report():
+    """An absent publication rule cannot create trusted measurement origin."""
     platform = _unique("max")
     channel = _channel(platform)
     fmt = _fmt()
     for engagement in (15, 15, 15):
         _publish(channel, fmt, engagement=engagement)
 
+    report = _report(platform)
+    display = report["formats"][fmt]
+    assert (display["measured"], display["avg_engagement"], display["trusted_measured"],
+            display["legacy_measured"], display["invalid_snapshots"], display["provenance"]) == (
+        3, 15.0, 0, 3, 0, "UNKNOWN",
+    )
+    assert report["measurement"][fmt]["publication"]["sample_size"] == 3
+    assert report["measurement"][fmt]["publication"]["evidence_status"] == EVIDENCE_UNRULLED
     row = planner_history(platform, days=WINDOW_DAYS, now=NOW)[fmt]
-
-    assert row["measured"] == 3
+    assert row["measured"] == 0
     assert row["unevidenced_measured"] == 0
     assert row["unrulled_published"] == 3
-    assert row["avg_engagement"] == pytest.approx(15.0)
+    assert row["avg_engagement"] is None
     assert row["publication_evidence"] == EVIDENCE_UNRULLED
+    assert (row["sample_size"], row["reliable"], row["provenance"]) == (0, False, "UNKNOWN")
 
 
 # ------------------------------------------------------------------- coverage
@@ -576,24 +658,45 @@ def test_coverage_does_not_call_a_platform_measured_on_the_strength_of_drafts():
     assert after["status"] != STATUS_MEASURED
 
 
-def test_coverage_ratio_is_none_when_there_is_nothing_to_divide_by(monkeypatch):
+def test_coverage_ratio_is_none_when_there_is_nothing_to_divide_by(monkeypatch, tmp_path):
     """`0.0` answered «no publication exists» with «nothing was measured».
 
     A farm that has published nothing and a farm nobody reads are two different
     facts, and the number must not collapse them.
     """
-    platform = _unique("empty")
-    _channel(platform)
-    monkeypatch.setattr(coverage_module, "_platform_keys", lambda: {platform})
+    global_channel = _channel("vk")
+    global_public_id = _publish(global_channel, _fmt(), engagement=10, journal="posted")
+    _mark_known(global_public_id)
+    assert _coverage_row("vk")["trusted_measured"] >= 1
 
-    report = measurement_coverage(now=NOW)
+    # The loader unions raw provenance platforms with configured destinations.
+    # A complete temp schema isolates this empty-farm assertion from the known
+    # global snapshot above and any rows an earlier test left in the shared DB.
+    engine = create_engine(f"sqlite:///{(tmp_path / 'empty_coverage.db').as_posix()}")
+    session_module._configure_sqlite(engine)
+    Base.metadata.create_all(engine)
+    try:
+        with monkeypatch.context() as isolated:
+            isolated.setattr(session_module, "_engine", engine)
+            isolated.setattr(session_module, "_SessionFactory", sessionmaker(
+                bind=engine, expire_on_commit=False,
+            ))
+            platform = _unique("empty")
+            _channel(platform)
+            report = measurement_coverage(now=NOW)
 
-    assert report["totals"]["published"] == 0
-    assert report["coverage"] is None
-    assert report["coverage_evidenced"] is None
-    assert report["platforms"][platform]["published_evidenced"] == 0
-    # ... and the per-platform fields still tell the two states apart.
-    assert report["platforms"][platform]["status"] != STATUS_MEASURED
+            assert set(report["platforms"]) == {platform}
+            assert report["provenance"]["platforms"] == {}
+            assert report["provenance"]["snapshots_total"] == 0
+            assert report["totals"]["published"] == 0
+            assert report["coverage"] is None
+            assert report["coverage_evidenced"] is None
+            assert report["platforms"][platform]["published_evidenced"] == 0
+            # ... and the per-platform fields still tell the two states apart.
+            assert report["platforms"][platform]["status"] != STATUS_MEASURED
+    finally:
+        engine.dispose()
+    assert _coverage_row("vk")["trusted_measured"] >= 1
 
 
 def test_coverage_unevidenced_publications_are_said_in_the_reason():

@@ -14,6 +14,7 @@ from tgfarm.core.logging import get_logger
 from tgfarm.core.text import tokens
 from tgfarm.db.models import Post, PostStat
 from tgfarm.db.session import session_scope
+from tgfarm.s8_analytics import post_metric_cohorts
 
 log = get_logger(__name__)
 
@@ -109,13 +110,14 @@ def style_profile(channel_id: str, days: int = 14, min_quality: float = 0.0) -> 
                 Post.published_at >= cutoff,
             )
         ).scalars().all()
-        stats: dict[int, PostStat] = {}
-        for row in rows:
-            stat = session.execute(
-                select(PostStat).where(PostStat.post_id == row.id).order_by(PostStat.collected_at.desc())
-            ).scalars().first()
-            if stat is not None:
-                stats[row.id] = stat
+        cohorts = post_metric_cohorts(session, rows)
+        stats = {
+            row.id: cohorts[row.id].trusted for row in rows
+            if cohorts[row.id].trusted is not None
+        }
+        # Even the zero-threshold fallback must stay inside measured primary
+        # evidence; unmeasured/legacy texts cannot become style training samples.
+        rows = [row for row in rows if row.id in stats]
 
     if not rows:
         return StyleProfile(channel_id=channel_id)

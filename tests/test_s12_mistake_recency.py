@@ -105,7 +105,9 @@ def test_a_stale_worst_angle_is_removed_when_it_becomes_the_best(monkeypatch):
     monkeypatch.setattr(
         s12_learning,
         "angle_performance",
-        lambda days, channel_id=None: {"news": {"n": 9, "quality": 0.9}},
+        lambda days, channel_id=None: {"news": {"n": 9, "quality": 0.9, "provenance": {
+            "version": "metric-provenance-v1", "cohort": "trusted_primary", "materials": 9,
+        }}},
     )
 
     s12_learning._learn_channel(CHANNEL_ID)

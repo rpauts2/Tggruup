@@ -29,7 +29,9 @@ Four rules keep it honest:
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Awaitable, Callable
+from urllib.parse import urljoin
 
 import httpx
 
@@ -49,26 +51,47 @@ DEFAULT_MAX_REQUESTS = 40
 
 #: A page larger than this is almost never an article and always memory pressure.
 HTML_LIMIT = 2_000_000
+MAX_REDIRECTS = 5
+REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 
 
-async def _fetch_page(client: httpx.AsyncClient, url: str) -> str | None:
+@dataclass
+class _RequestBudget:
+    remaining: int
+
+
+async def _fetch_page(
+    client: httpx.AsyncClient, url: str, *, budget: _RequestBudget | None = None
+) -> str | None:
     """The article HTML, or None. Never raises: a page is optional enrichment."""
-    try:
-        assert_public_http_url(url)
-    except UnsafeURLError as exc:
-        log.debug("enrich: url refused %s: %s", url[:90], exc)
-        return None
-
-    await PACE.wait(url)
-    try:
-        response = await client.get(url)
-    except Exception as exc:  # noqa: BLE001 - one dead publisher is not an outage
-        log.debug("enrich: fetch failed %s: %s", url[:90], exc)
-        return None
-    if response.status_code != 200:
+    for hop in range(MAX_REDIRECTS + 1):
+        if budget is not None and budget.remaining <= 0:
+            return None
+        try:
+            # Redirects are requests too: check the next destination before
+            # asking the client to access it, then pace its own host.
+            assert_public_http_url(url)
+            await PACE.wait(url)
+            if budget is not None:
+                budget.remaining -= 1
+            response = await client.get(url, follow_redirects=False)
+            if response.status_code == 200:
+                return response.text[:HTML_LIMIT]
+            if response.status_code in REDIRECT_STATUSES:
+                location = response.headers.get("location")
+                if not location or hop == MAX_REDIRECTS:
+                    return None
+                url = urljoin(url, location)
+                continue
+        except UnsafeURLError as exc:
+            log.debug("enrich: url refused %s: %s", url[:90], exc)
+            return None
+        except Exception as exc:  # noqa: BLE001 - one dead publisher is not an outage
+            log.debug("enrich: fetch failed %s: %s", url[:90], exc)
+            return None
         log.debug("enrich: HTTP %s for %s", response.status_code, url[:90])
         return None
-    return response.text[:HTML_LIMIT]
+    return None
 
 
 def _is_candidate(item: RawItem, min_chars: int) -> bool:
@@ -123,32 +146,34 @@ async def enrich_thin_items(
         return 0
     urls = list(groups)[:budget]
 
+    async def apply(fetcher: Callable[[str], Awaitable[str | None]]) -> int:
+        enriched = 0
+        # Sequential by design: pacing and the page budget preserve feed order.
+        for url in urls:
+            page = await fetcher(url)
+            if not page:
+                continue
+            body = extract_article_text(page, max_chars=max_chars)
+            # Keep the teaser when a paywall or JS shell yields less text.
+            enriched += _apply_body(groups[url], body)
+        if enriched:
+            log.info("enrich: %d thin items got the article body (%d pages)", enriched, len(urls))
+        return enriched
+
+    if fetch is not None:
+        return await apply(fetch)
+
     settings = get_settings()
-    if fetch is None:
-        async with httpx.AsyncClient(
-            timeout=min(settings.http_timeout_s, 20.0),
-            follow_redirects=True,
-            headers={
-                "User-Agent": settings.user_agent,
-                "Accept-Language": "ru,en;q=0.8",
-            },
-        ) as client:
+    request_budget = _RequestBudget(budget)
+    async with httpx.AsyncClient(
+        timeout=min(settings.http_timeout_s, 20.0),
+        follow_redirects=False,
+        headers={
+            "User-Agent": settings.user_agent,
+            "Accept-Language": "ru,en;q=0.8",
+        },
+    ) as client:
+        async def fetch_page(url: str) -> str | None:
+            return await _fetch_page(client, url, budget=request_budget)
 
-            async def fetch(url: str) -> str | None:  # type: ignore[misc]
-                return await _fetch_page(client, url)
-
-    enriched = 0
-    # Sequential by design: `fetch` already paces per host, and serially the
-    # budget is spent on the pages that come first rather than raced against.
-    for url in urls:
-        page = await fetch(url)
-        if not page:
-            continue
-        body = extract_article_text(page, max_chars=max_chars)
-        # A page that extracts to less than the teaser it would replace is a failed
-        # read (a paywall notice, a JS shell), not an article. Keep the teaser.
-        enriched += _apply_body(groups[url], body)
-
-    if enriched:
-        log.info("enrich: %d thin items got the article body (%d pages)", enriched, len(urls))
-    return enriched
+        return await apply(fetch_page)

@@ -3187,6 +3187,8 @@ tasks:
       - tgfarm/s8_analytics/dzen_web.py
       - tgfarm/s8_analytics/attribution.py
       - tests/test_dzen_analytics.py
+      - tests/test_metrics_evidence_denominators.py
+      - tests/test_collector_registry.py
       - tests/test_freshness_claims.py
       - tests/test_w24m_attribution.py
     depends_on: [P47-B, P47-D]
@@ -3269,3 +3271,973 @@ tasks:
       - 'TEST_VERIFIED by coordinator: full repository suite - 4573 passed, 33 skipped, 4 xfailed, 0 failed, 2 warnings, 360.39s.'
       - 'UNKNOWN: live MAX endpoint behavior was not exercised.'
     next_action: 'Closed for offline implementation; live MAX publication remains UNKNOWN.'
+
+  - id: P48-A
+    title: Remove standing API credentials from Desktop navigation URLs
+    description: >
+      Desktop browser and PyWebView navigation still append the admin token to
+      the dashboard URL even though the root response already supplies the
+      authenticated bootstrap and media cookie. Remove the redundant query.
+    priority: critical
+    category: security
+    status: INTEGRATED
+    owner_role: Security Engineer
+    owner_agent: coordinator
+    base_sha: 7f227590993d2aa5bdd8d9186547f213f210c7be
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/desktop.py
+      - tests/test_desktop_url_credentials.py
+    depends_on: []
+    blocked_by: []
+    p_refs: []
+    acceptance: >
+      Browser and PyWebView open only the credential-free dashboard URL.
+      Loading that URL still supplies the existing bootstrap header credential
+      and HttpOnly SameSite=Strict cookie; subsequent authenticated API requests
+      work without a query token. No running Desktop process is restarted.
+    test_commands:
+      - 'NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_desktop_url_credentials.py tests/test_api_auth_desktop.py tests/test_w24a_sentinel_no_secret_leaks.py tests/test_youtube_oauth.py'
+      - '.venv/Scripts/python.exe -m compileall -q tgfarm/desktop.py tests/test_desktop_url_credentials.py'
+    review_status: SELF_CHECKED_BY_COORDINATOR
+    integration_status: INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    tool_calls_used: null
+    started_at: '2026-12-13T08:20:00+00:00'
+    updated_at: '2026-12-13T08:26:03+00:00'
+    completed_at: '2026-12-13T08:26:03+00:00'
+    evidence:
+      - 'RED: browser and PyWebView URL regressions failed before implementation; clean-root authentication test already passed.'
+      - 'GREEN: Desktop, API auth, sentinel leak and YouTube OAuth slice - 72 passed, 0 failed, 2 warnings in 9.31s.'
+      - 'CODE_VERIFIED: both Desktop navigation consumers use server.url directly; API bootstrap and cookie behavior is unchanged.'
+      - 'UNKNOWN: native GUI runtime was not launched; test uses a fake PyWebView host and an isolated TestClient.'
+    next_action: 'Closed for offline implementation; native GUI verification remains UNKNOWN.'
+
+  - id: P49-A
+    title: Keep S1 article enrichment client alive and validate redirect targets
+    description: >
+      Default enrichment closes AsyncClient before the fetch loop. Restore the
+      real consumer path and prevent redirect chains from bypassing the existing
+      public-URL policy. Preserve request caps, pacing and additive extraction.
+    priority: high
+    category: reliability
+    status: INTEGRATED
+    owner_role: Ingestion Engineer
+    owner_agent: pipeline_audit
+    base_sha: 7f227590993d2aa5bdd8d9186547f213f210c7be
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/s1_sources/enrich.py
+      - tests/test_s1_article_body_enrichment.py
+      - tests/test_source_enrichment_transport.py
+    depends_on: []
+    blocked_by: []
+    p_refs: []
+    acceptance: >
+      Default-client regression fails before implementation and passes after.
+      Fetches run inside the client lifetime. Every redirect target is checked
+      before fetching, with bounded redirects and private targets refused. The
+      configured total request allowance counts redirects as requests.
+      Injected-fetch behavior, request cap, one-fetch-per-URL and additive updates
+      remain covered. No production DB, real network or live action.
+    test_commands:
+      - 'NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_s1_article_body_enrichment.py tests/test_s1_enrichment_is_wired.py tests/test_source_enrichment_transport.py tests/test_source_text_extraction.py'
+      - '.venv/Scripts/python.exe -m compileall -q tgfarm/s1_sources/enrich.py'
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    started_at: '2026-12-13T08:59:59+00:00'
+    updated_at: '2026-12-13T09:38:13+00:00'
+    completed_at: '2026-12-13T09:38:13+00:00'
+    evidence:
+      - 'CODE_VERIFIED: default fetch loop follows AsyncClient context exit; injected-fetch tests do not exercise that lifetime.'
+      - 'CODE_VERIFIED before fix: follow_redirects=True validated only the initial URL.'
+      - 'RED: transport regressions 9 failed, 1.19s; request-budget follow-up 2 failed, 9 deselected, 1.58s.'
+      - 'TEST_VERIFIED by coordinator: source transport/enrichment/extraction suite 31 passed, 0 failed, 0 skipped, 1.64s.'
+      - 'INDEPENDENT_REVIEW: installed HTTPX AsyncClient + MockTransport safe/unsafe redirects, 9 scenarios passed without sockets; coordinator accepted common request budget across pages and redirects.'
+      - 'CODE_VERIFIED: seam S1.run->_enrich->enrich_thin_items preserved; default fetch inside client lifetime; injected-fetch behavior unchanged.'
+      - 'TEST_VERIFIED: final full suite 4591 passed, 0 failed, 33 skipped, 4 xfailed, 2 warnings, 353.56s; compileall/JS/secret scan/diff-check exit 0.'
+    next_action: 'Offline implementation accepted; live enrichment effect remains UNKNOWN.'
+
+  - id: P49-B
+    title: Keep primary VK and Dzen publications out of Telegram attribution
+    description: >
+      collect_refs_and_measurements currently labels all published Post rows and
+      every PostStat as Telegram. Scope primary Telegram references and matching
+      stats to the actual channel platform while preserving crosspost attribution
+      and the existing unknown/orphan contracts.
+    priority: high
+    category: reliability
+    status: INTEGRATED
+    owner_role: Analytics Engineer
+    owner_agent: reliability_audit
+    base_sha: 7f227590993d2aa5bdd8d9186547f213f210c7be
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/s8_analytics/attribution.py
+      - tests/test_attribution_platform_scope.py
+    depends_on: []
+    blocked_by: []
+    p_refs: []
+    acceptance: >
+      Mixed Telegram/VK/Dzen regression reproduces inflated Telegram attribution
+      before the fix. Only Telegram primary rows populate tg keys; non-Telegram
+      PostStat rows do not fabricate Telegram measurements. Valid Dzen crosspost
+      stats, Telegram receipt de-duplication, empty coverage and orphan stats stay
+      correct. Existing API shape remains unchanged; no production DB access.
+    test_commands:
+      - 'NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_attribution_platform_scope.py tests/test_w24m_attribution.py tests/test_dzen_analytics.py tests/test_metrics_coverage.py'
+      - '.venv/Scripts/python.exe -m compileall -q tgfarm/s8_analytics/attribution.py'
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    started_at: '2026-12-13T08:59:59+00:00'
+    updated_at: '2026-12-13T09:54:02+00:00'
+    completed_at: '2026-12-13T09:54:02+00:00'
+    evidence:
+      - 'CODE_VERIFIED before fix: primary Post query did not join Channel/platform and marked every result platform=telegram.'
+      - 'RED: mixed-platform regressions 4 failed, 0 passed, 2.30s; focused GREEN 40 passed, 0 failed, 1 warning, 2.29s.'
+      - 'TEST_VERIFIED by coordinator: attribution/UI/Dzen/coverage/freshness suite 97 passed, 0 failed, 1 warning, 12.61s.'
+      - 'CODE_VERIFIED: metrics endpoint->attribution_report->Channel.platform-scoped queries; Telegram receipt dedup and historical orphan behavior retained.'
+      - 'TEST_VERIFIED: final full suite 4591 passed, 0 failed, 33 skipped, 4 xfailed, 2 warnings, 353.56s; compileall/JS/secret scan/diff-check exit 0.'
+      - 'UNKNOWN: live publications, production DB and live metrics were not accessed.'
+    next_action: 'Offline implementation accepted; metric provenance and repeated Dzen receipts are separate backlog.'
+
+  - id: P49-C
+    title: Refresh evidence-based comparison, improvement plan and verification checkpoint
+    description: >
+      Compare current TgFarm consumers with primary-source product documentation,
+      distinguish already integrated work from remaining gaps, prioritize follow-up
+      acceptance and independently verify the first implementation wave.
+    priority: high
+    category: product
+    status: INTEGRATED
+    owner_role: Orchestrator
+    owner_agent: coordinator
+    base_sha: 7f227590993d2aa5bdd8d9186547f213f210c7be
+    worktree: .
+    branch: main
+    allowed_paths:
+      - docs/WORKPLAN_20261213.md
+      - docs/orchestration/queue.yaml
+      - docs/CONTINUATION_STATE.md
+    depends_on: []
+    blocked_by: []
+    p_refs: []
+    acceptance: >
+      Dated comparison links primary sources and local consumers; to-do entries
+      have acceptance and test commands. Existing dirty work is preserved.
+      Coordinator reads implementation diffs, validates seams and records exact
+      test counts. Live status remains UNKNOWN until owner-run measurement.
+    test_commands:
+      - 'NO_PROXY= no_proxy= .venv/Scripts/python.exe tools/queue_check.py'
+      - 'NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q --tb=line'
+      - '.venv/Scripts/python.exe -m compileall -q tgfarm tests'
+      - 'node --check tgfarm/ui/app.js'
+      - 'NO_PROXY= no_proxy= .venv/Scripts/python.exe tools/scan_secrets.py'
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    started_at: '2026-12-13T08:59:59+00:00'
+    updated_at: '2026-12-13T09:54:02+00:00'
+    completed_at: '2026-12-13T09:54:02+00:00'
+    evidence:
+      - 'CODE_VERIFIED: existing P46/P47 reliability work is committed at 7f22759; P48-A dirty implementation is preserved.'
+      - 'DOCUMENTED_ONLY: dated primary-source comparison Postiz/Buffer/Mixpost/Langfuse in docs/WORKPLAN_20261213.md; marketing features are not live quality evidence.'
+      - 'TEST_VERIFIED: final full suite 4591 passed, 0 failed, 33 skipped, 4 xfailed, 2 warnings, 353.56s; compileall/JS/secret scan/diff-check exit 0.'
+    next_action: 'Execute highest-priority prepared backlog in disjoint file scopes; live operations require owner gates.'
+
+  - id: P50-A
+    title: "Scope Telegram metrics collection to Telegram channels"
+    description: "RED mixed Telegram/VK/Dzen rows proves only actual Telegram channels generate requested chat/message pairs; preserve exact-ID lookup, partial coverage and unknown chat semantics. No live API or production DB."
+    priority: high
+    category: reliability
+    status: INTEGRATED
+    owner_role: "Analytics Engineer"
+    owner_agent: telegram_scope
+    base_sha: 7f227590993d2aa5bdd8d9186547f213f210c7be
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/tg_sync.py
+      - tests/test_telegram_metrics_platform_scope.py
+    depends_on: [P49-A, P49-B]
+    blocked_by: []
+    p_refs: []
+    acceptance: "RED mixed Telegram/VK/Dzen rows proves only actual Telegram channels generate requested chat/message pairs; preserve exact-ID lookup, partial coverage and unknown chat semantics. No live API or production DB."
+    test_commands:
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_telegram_metrics_platform_scope.py tests/test_tg_post_stats_collection.py tests/test_telegram_metrics_job.py tests/test_channel_sync_job.py tests/test_w26tg_message_id.py tests/test_metrics_coverage.py"
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    started_at: "2026-12-13T10:27:41+00:00"
+    updated_at: "2026-12-13T11:03:10+00:00"
+    completed_at: "2026-12-13T11:03:10+00:00"
+    evidence:
+      - "HISTORICAL CODE_VERIFIED: follow-up identified by initial P49 audit before implementation; subsequent evidence records current offline acceptance. Live effect remains UNKNOWN."
+      - "RED: mixed-platform collector regressions 4 failed, 0 passed, 5.09s."
+      - "TEST_VERIFIED: six-file Telegram metrics/coverage slice 104 passed, 0 failed, 1 warning, 19.45s."
+      - "INDEPENDENT_REVIEW: platform filter before LIMIT accepted; exact-ID, fallback chat, daily upsert and partial coverage retained."
+      - "TEST_VERIFIED by coordinator: combined P50 integration suite 360 passed, 0 failed, 1 warning, 19.33s."
+      - "TEST_VERIFIED final: full suite 4612 passed, 0 failed, 33 skipped, 4 xfailed, 2 warnings, 576.55s. compileall, JS syntax, secret scan and diff-check exit 0."
+      - "TEST_VERIFIED: final queue 85 tasks, 0 problems; queue regression suite 43 passed, 0 failed, 2.80s. Live/CI/native GUI remain UNKNOWN."
+    next_action: "Offline implementation accepted; continue prepared P51-A/P50-F in disjoint scopes. Live effect remains UNKNOWN."
+
+  - id: P50-B
+    title: "Preserve RSS HTML structure until article text extraction"
+    description: "RED default RSS collector fixture shows article paragraphs reach existing extractor before strip_html destroys structure; plain summaries and source URL attribution remain unchanged; no new extractor dependency."
+    priority: medium
+    category: reliability
+    status: INTEGRATED
+    owner_role: "Ingestion Engineer"
+    owner_agent: coordinator
+    base_sha: 7f227590993d2aa5bdd8d9186547f213f210c7be
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/s1_sources/collectors.py
+      - tests/test_rss_article_extraction.py
+    depends_on: [P49-A, P49-B]
+    blocked_by: []
+    p_refs: []
+    acceptance: "RED default RSS collector fixture shows article paragraphs reach existing extractor before strip_html destroys structure; plain summaries and source URL attribution remain unchanged; no new extractor dependency."
+    test_commands:
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_rss_article_extraction.py tests/test_source_text_extraction.py tests/test_telegram_and_sources.py tests/test_s1_article_body_enrichment.py tests/test_s1_enrichment_is_wired.py tests/test_collector_registry.py"
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    started_at: "2026-12-13T10:35:00+00:00"
+    updated_at: "2026-12-13T11:03:10+00:00"
+    completed_at: "2026-12-13T11:03:10+00:00"
+    evidence:
+      - "HISTORICAL CODE_VERIFIED: follow-up identified by initial P49 audit before implementation; subsequent evidence records current offline acceptance. Live effect remains UNKNOWN."
+      - "RED: RSS/GNews extraction regressions 5 failed, 2 passed, 1.31s."
+      - "TEST_VERIFIED: feed extraction/source/registry/enrichment slice 87 passed, 0 failed, 3.97s."
+      - "INDEPENDENT_REVIEW: both _entry_text consumers call to_raw->extract_article_text; markup is sanitized before storage, URLs and media unchanged."
+      - "TEST_VERIFIED by coordinator: combined P50 integration suite 360 passed, 0 failed, 1 warning, 19.33s."
+      - "TEST_VERIFIED final: full suite 4612 passed, 0 failed, 33 skipped, 4 xfailed, 2 warnings, 576.55s. compileall, JS syntax, secret scan and diff-check exit 0."
+      - "TEST_VERIFIED: final queue 85 tasks, 0 problems; queue regression suite 43 passed, 0 failed, 2.80s. Live/CI/native GUI remain UNKNOWN."
+    next_action: "Offline implementation accepted; continue prepared P51-A/P50-F in disjoint scopes. Live effect remains UNKNOWN."
+
+  - id: P50-C
+    title: "Give S4 verifier bounded source text with explicit provenance"
+    description: "RED prompt inspection proves model receives bounded source title/text tied to the allowed URL, never URL alone; retain lexical/numeric/date checks and budget accounting; explicit truncation and deterministic fixtures; no paid calls."
+    priority: high
+    category: reliability
+    status: INTEGRATED
+    owner_role: "Generation Engineer"
+    owner_agent: verifier_context
+    base_sha: 7f227590993d2aa5bdd8d9186547f213f210c7be
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/s4_generation/__init__.py
+      - tests/test_verifier_source_context.py
+    depends_on: [P49-A, P49-B]
+    blocked_by: []
+    p_refs: []
+    acceptance: "RED prompt inspection proves model receives bounded source title/text tied to the allowed URL, never URL alone; retain lexical/numeric/date checks and budget accounting; explicit truncation and deterministic fixtures; no paid calls."
+    test_commands:
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_verifier_source_context.py tests/test_quality.py tests/test_quality_stage_budget.py tests/test_lifecycle_and_policy.py tests/test_s4_durable_format_lessons.py tests/test_pipeline.py"
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    started_at: "2026-12-13T10:27:41+00:00"
+    updated_at: "2026-12-13T11:03:10+00:00"
+    completed_at: "2026-12-13T11:03:10+00:00"
+    evidence:
+      - "HISTORICAL CODE_VERIFIED: follow-up identified by initial P49 audit before implementation; subsequent evidence records current offline acceptance. Live effect remains UNKNOWN."
+      - "RED: verifier source context suite 8 failed, 2 passed, 4.28s."
+      - "TEST_VERIFIED: verifier/quality/policy/S4/pipeline slice 169 passed, 0 failed, 7.06s."
+      - "INDEPENDENT_REVIEW: serialized source context bounded including JSON escaping and metadata; exact URLs retained or omitted, duplicate semantics and policy/numeric/date checks preserved."
+      - "TEST_VERIFIED by coordinator: combined P50 integration suite 360 passed, 0 failed, 1 warning, 19.33s."
+      - "TEST_VERIFIED final: full suite 4612 passed, 0 failed, 33 skipped, 4 xfailed, 2 warnings, 576.55s. compileall, JS syntax, secret scan and diff-check exit 0."
+      - "TEST_VERIFIED: final queue 85 tasks, 0 problems; queue regression suite 43 passed, 0 failed, 2.80s. Live/CI/native GUI remain UNKNOWN."
+    next_action: "Offline implementation accepted; continue prepared P51-A/P50-F in disjoint scopes. Live effect remains UNKNOWN."
+
+  - id: P50-D
+    title: "Specify platform provenance and material deduplication for Dzen attribution"
+    description: "RED duplicate Dzen receipts count one material; Telegram-origin PostStat must not prove Dzen measurement. Define platform-specific evidence contract before implementation; do not migrate production or silently fabricate provenance absent in schema."
+    priority: high
+    category: reliability
+    status: BACKLOG
+    owner_role: "Analytics Engineer"
+    owner_agent: null
+    base_sha: 7f227590993d2aa5bdd8d9186547f213f210c7be
+    worktree: null
+    branch: main
+    allowed_paths:
+      - tgfarm/s8_analytics/attribution.py
+      - tgfarm/s8_analytics/dzen_web.py
+      - tests/test_dzen_attribution_provenance.py
+    depends_on: [P49-A, P49-B]
+    blocked_by: []
+    p_refs: []
+    acceptance: "RED duplicate Dzen receipts count one material; Telegram-origin PostStat must not prove Dzen measurement. Define platform-specific evidence contract before implementation; do not migrate production or silently fabricate provenance absent in schema."
+    test_commands:
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_dzen_attribution_provenance.py tests/test_w24m_attribution.py tests/test_dzen_analytics.py tests/test_attribution_platform_scope.py"
+    review_status: PENDING
+    integration_status: NOT_INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    started_at: null
+    updated_at: '2026-12-13T11:46:32+00:00'
+    completed_at: null
+    evidence:
+      - "HISTORICAL CODE_VERIFIED: follow-up identified by initial P49 audit before implementation; subsequent evidence records current offline acceptance. Live effect remains UNKNOWN."
+      - "CODE_VERIFIED by read-only audit: PostStat has no platform/collector/remote identity. TG, Dzen and VK write by post_id; latest/max readers feed S8/S12. Current Channel.platform is mutable configuration, not historical provenance."
+      - "UNKNOWN: historical per-platform measurement origin; do not infer it from impressions/opens or a Dzen receipt. P51-A separates safe material receipt deduplication."
+      - "CODE_VERIFIED: design audit also found direct consumers style/distribution/API/coverage/freshness and persistent metric-derived S12 lessons. Proposed staged contract recorded in WORKPLAN_20261213.md; implementation remains UNKNOWN."
+    next_action: "Proposed contract documented in WORKPLAN_20261213.md: schema/identity, writers, decision readers, versioned learning, reporting, owner rollout. Prepare individually scoped packages before edits; current narrow allowed_paths do not authorize the full migration. Keep historical origin UNKNOWN."
+
+  - id: P50-E
+    title: "Require material evidence when reconciling publication outcomes"
+    description: "Specify backward-compatible API/UI evidence input; RED confirms missing or invalid URL cannot silently establish verified material or release unknown claim; retain explicit operator retry_after_check and no automatic unknown replay."
+    priority: medium
+    category: reliability
+    status: INTEGRATED
+    owner_role: "Publishing Engineer"
+    owner_agent: independent_review
+    base_sha: 7f227590993d2aa5bdd8d9186547f213f210c7be
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/api.py
+      - tgfarm/ui/app.js
+      - tests/test_reconcile_material_proof.py
+      - tests/test_reconcile_keeps_journal_ids.py
+      - tests/test_pipeline.py
+      - tests/test_journal_readers_shared.py
+    depends_on: [P49-A, P49-B]
+    blocked_by: []
+    p_refs: []
+    acceptance: "Specify backward-compatible API/UI evidence input; RED confirms missing or invalid URL cannot silently establish verified material or release unknown claim; retain explicit operator retry_after_check and no automatic unknown replay."
+    test_commands:
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_reconcile_material_proof.py tests/test_reconcile_keeps_journal_ids.py tests/test_crosspost_claim_gate_journal.py"
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    started_at: '2026-12-13T13:15:00+00:00'
+    updated_at: '2026-12-13T13:38:00+00:00'
+    completed_at: '2026-12-13T13:38:00+00:00'
+    evidence:
+      - "HISTORICAL CODE_VERIFIED: follow-up identified by initial P49 audit before implementation; subsequent evidence records current offline acceptance. Live effect remains UNKNOWN."
+      - 'CODE_VERIFIED: audit confirms URL-less operator confirmation can release claim/mark published; three UI consumers must change. Existing URL-less success tests require explicit contract updates.'
+      - 'RED: missing/invalid evidence suite 25 failed, 1 passed, 1.60s; root destination binding review 4 failed, 1 passed, 1.67s.'
+      - 'TEST_VERIFIED: final nine-file publishing/auth/UI slice 514 passed, 0 failed, 2 warnings, 21.70s; compileall/JS syntax/scoped diff/Ruff new tests exit 0.'
+      - 'TEST_VERIFIED by root: independent proof/legacy/claim/pipeline/shared-journal slice 244 passed, 0 failed, 1 warning, 6.32s; all three UI consumers and both API seams read.'
+      - 'CODE_VERIFIED: supported proof binding is Telegram primary, VK primary/crosspost and Dzen primary. MAX/other unsupported bindings preserve unknown; no capability promotion. Live remote lookup UNKNOWN.'
+      - 'TEST_VERIFIED: full RED4786 passed/6 failed/471.12s exposed proof fixture leak; owned-ID finalizer made ordered slice62 passed/4.82s, root62/3.01s.'
+      - 'TEST_VERIFIED: second full RED4786 passed/6 failed/499.30s exposed residual old pipeline fixture. Single-test RED6 failed20 passed/4.19s, four-file ordered RED6 failed216 passed/5.04s. UUID-owned finalizer GREEN222 passed/5.02s, root222/4.92s; assertions and production behavior unchanged.'
+      - 'TEST_VERIFIED final: 4792 passed, 0 failed, 33 skipped, 4 xfailed, 2 warnings, 753.33s; native exit0, wall757.87s. Root read durable p51-final-full.log and p51-final-exit.json. compileall/JS/secret scan/diff-check exit0. No live proof.'
+    next_action: "Offline proof requirement and repaired full acceptance complete (4792 passed, 0 failed, 753.33s). Unsupported binding and missing observed TG identity require separately scoped evidence work, never blind retries."
+
+  - id: P50-F
+    title: "Build paired evaluation harness on a fixed synthetic offline corpus"
+    description: "Fixed corpus and deterministic comparison preserve source provenance and paired control/strategy; report factual/quality/cost/latency and insufficient_sample honestly; offline fixture results never imply real model quality or live lift."
+    priority: medium
+    category: reliability
+    status: INTEGRATED
+    owner_role: "Evaluation Engineer"
+    owner_agent: benchmark_corpus
+    base_sha: 7f227590993d2aa5bdd8d9186547f213f210c7be
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/agents/benchmark.py
+      - tests/test_agent_benchmark.py
+      - tests/fixtures/editorial_benchmark.json
+    depends_on: [P49-A, P49-B]
+    blocked_by: []
+    p_refs: []
+    acceptance: "Fixed corpus and deterministic comparison preserve source provenance and paired control/strategy; report factual/quality/cost/latency and insufficient_sample honestly; offline fixture results never imply real model quality or live lift."
+    test_commands:
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_agent_benchmark.py"
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    started_at: '2026-12-13T11:26:30+00:00'
+    updated_at: '2026-12-13T13:08:00+00:00'
+    completed_at: '2026-12-13T13:08:00+00:00'
+    evidence:
+      - "HISTORICAL CODE_VERIFIED: follow-up identified by initial P49 audit before implementation; subsequent evidence records current offline acceptance. Live effect remains UNKNOWN."
+      - 'RED: initial corpus suite 21 failed, 9 passed, 13.63s; oversized integer 1 failed, 13.15s; aggregate overflow 1 failed, 11.94s.'
+      - 'TEST_VERIFIED: final benchmark suite 40 passed, 0 failed, 1 warning, 12.09s; 12 synthetic cases and 15 source identities; 31 new tests.'
+      - 'CODE_VERIFIED: public offline runner requires evaluator, isolates paired inputs, hashes exact sources, rejects invalid/mutated results; fixture records excluded from online CLI/API aggregates.'
+      - 'TEST_VERIFIED: reusable harness/corpus is consumed by integrated P51-B actual S4/S5 scripted replay. Real semantic model quality and strategy lift remain UNKNOWN.'
+      - 'TEST_VERIFIED: root combined slice 135 passed, 0 failed, 1 warning, 31.73s; independent numeric review 11 passed, 29 deselected, 2.11s and four strict JSON probes.'
+      - 'UNKNOWN: previous full-suite process became unavailable after interruption; no final count recovered. A new full run follows P51-B/P50-G integration.'
+      - 'TEST_VERIFIED final: 4792 passed, 0 failed, 33 skipped, 4 xfailed, 2 warnings, 753.33s; native exit0, wall757.87s. Root read durable p51-final-full.log and p51-final-exit.json. compileall/JS/secret scan/diff-check exit0. No live proof.'
+    next_action: 'Harness and P51-B scripted replay integrated; full acceptance 4792 passed, 0 failed, 753.33s. Keep scripted contract evidence separate from real model quality.'
+
+  - id: P50-G
+    title: "Measure S1 source-text yield before and after owner-controlled collection"
+    description: "Use only mode=ro for production reads; compare thin/usable shares and reject reasons on dated before/after snapshots; owner controls any collection/write/live action. Preserve prior evidence tags; no extrapolation from fixtures."
+    priority: medium
+    category: reliability
+    status: INTEGRATED
+    owner_role: "Operations Analyst"
+    owner_agent: source_measurement
+    base_sha: 7f227590993d2aa5bdd8d9186547f213f210c7be
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tools/measure_source_text.py
+      - tests/test_measure_source_text.py
+      - docs/READINESS_MATRIX.md
+    depends_on: [P49-A, P49-B]
+    blocked_by: []
+    p_refs: []
+    acceptance: "Use only mode=ro for production reads; compare thin/usable shares and reject reasons on dated before/after snapshots; owner controls any collection/write/live action. Preserve prior evidence tags; no extrapolation from fixtures."
+    test_commands:
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_measure_source_text.py tests/test_s1_enrichment_is_wired.py"
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    started_at: '2026-12-13T13:05:00+00:00'
+    updated_at: '2026-12-13T13:26:23+00:00'
+    completed_at: '2026-12-13T13:26:23+00:00'
+    evidence:
+      - "HISTORICAL CODE_VERIFIED: follow-up identified by initial P49 audit before implementation; subsequent evidence records current offline acceptance. Live effect remains UNKNOWN."
+      - 'RED: initial 17 failed, 6 passed, 1.19s; malformed evidence follow-up 7 failed, 27 passed, 1.42s; root marker/overflow/cohort review 5 failed, 34 passed, 1.57s.'
+      - 'TEST_VERIFIED: final card slice 43 passed, 0 failed, 1.91s; expanded S1 slice 70 passed, 0 failed, 2.41s; compileall/Ruff/scoped diff/help exit 0.'
+      - 'TEST_VERIFIED by root: independent card slice 43 passed, 0 failed, 1.82s; transport/RSS combined 61 passed, 0 failed, 2.60s. CLI -> snapshot/compare seam and WAL snapshot isolation covered.'
+      - 'UNKNOWN: no production measurements or collection performed; fetch/paywall/redirect provenance absent from schema; causal lift not inferred from changed lengths.'
+      - 'TEST_VERIFIED final: 4792 passed, 0 failed, 33 skipped, 4 xfailed, 2 warnings, 753.33s; native exit0, wall757.87s. Root read durable p51-final-full.log and p51-final-exit.json. compileall/JS/secret scan/diff-check exit0. No live proof.'
+    next_action: "Tooling and operator usage documented in READINESS_MATRIX; full acceptance 4792 passed, 0 failed, 753.33s. Owner-dated comparable before/after snapshots still needed for actual source-text effect."
+
+  - id: P51-A
+    title: Deduplicate repeated Dzen receipts by verified material identity
+    description: >
+      Repeated posted journal receipts for the same local post and Dzen article
+      currently inflate attribution publications while the PostStat mapping
+      only addresses one receipt. Separate this repair from unresolved metric
+      provenance, which requires a wider producer/consumer contract.
+    priority: high
+    category: reliability
+    status: INTEGRATED
+    owner_role: Analytics Engineer
+    owner_agent: dzen_dedup
+    base_sha: 7f227590993d2aa5bdd8d9186547f213f210c7be
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/s8_analytics/attribution.py
+      - tests/test_dzen_material_dedup.py
+    depends_on: [P49-B]
+    blocked_by: []
+    p_refs: []
+    acceptance: >
+      RED same-post same-article repeated receipts produce one PublicationRef
+      after fix; normalized URL spellings of the same supported article ID
+      collapse, distinct article IDs remain distinct. Canonical receipt choice
+      is deterministic. Existing Telegram de-dup, invalid URL exclusions and
+      orphan contracts remain. Explicitly test ambiguous ownership and do not
+      silently guess measurement provenance or copy one snapshot to distinct
+      materials. No production migration or network operation.
+    test_commands:
+      - 'NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_dzen_material_dedup.py tests/test_w24m_attribution.py tests/test_attribution_platform_scope.py tests/test_dzen_analytics.py'
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    started_at: '2026-12-13T11:26:30+00:00'
+    updated_at: '2026-12-13T13:08:00+00:00'
+    completed_at: '2026-12-13T13:08:00+00:00'
+    evidence:
+      - 'CODE_VERIFIED: P50 read-only audit found repeated Dzen receipts count separately while public_id->log.id measurement mapping overwrites duplicates.'
+      - 'UNKNOWN: legacy PostStat platform provenance cannot be recovered from the current schema; P50-D retains that separate contract.'
+      - 'RED: receipt identity suite 11 failed, 6 passed, 24.88s before implementation.'
+      - 'TEST_VERIFIED: required attribution/Dzen slice 38 passed, 0 failed, 38.65s; UI/coverage/freshness slice 93 passed, 0 failed, 1 warning, 54.16s.'
+      - 'CODE_VERIFIED: API -> attribution_report -> canonical S7 material groups; representative minimum log.id; only bijective in-window ownership retains legacy PostStat join.'
+      - 'UNKNOWN: historical PostStat provenance and conflicts outside reporting window; no schema change or network operation.'
+      - 'TEST_VERIFIED: root combined slice 135 passed, 0 failed, 1 warning, 31.73s; independent attribution required slice 38 passed, 0 failed, 9.53s.'
+      - 'UNKNOWN: previous full-suite process became unavailable after interruption; final full count is not claimed.'
+      - 'TEST_VERIFIED final: 4792 passed, 0 failed, 33 skipped, 4 xfailed, 2 warnings, 753.33s; native exit0, wall757.87s. Root read durable p51-final-full.log and p51-final-exit.json. compileall/JS/secret scan/diff-check exit0. No live proof.'
+    next_action: 'Offline receipt dedup integrated; full acceptance 4792 passed, 0 failed, 753.33s. Preserve historical provenance UNKNOWN; P52-B prepares storage only.'
+
+  - id: P51-B
+    title: Replay fixed benchmark corpus through actual S4 and S5 consumers
+    description: >
+      The P50-F reusable harness accepts evaluator-supplied scores; fixture
+      pass counts do not measure the real generation pipeline. Add an offline
+      evaluator adapter that reaches existing generation, verification and
+      quality consumers with controlled provider responses and fixed time.
+    priority: medium
+    category: reliability
+    status: INTEGRATED
+    owner_role: Evaluation Engineer
+    owner_agent: pipeline_replay
+    base_sha: 7f227590993d2aa5bdd8d9186547f213f210c7be
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/agents/benchmark.py
+      - tests/test_agent_benchmark_pipeline.py
+      - tests/fixtures/editorial_benchmark.json
+    depends_on: [P50-F]
+    blocked_by: []
+    p_refs: []
+    acceptance: >
+      RED proves actual S4 generate/verify and S5 evaluate are reached for
+      both arms with identical sources, persona, angle, format and frozen time.
+      Test-owned runtime fixtures inject provider/policy/time with temporary
+      DB; never monkeypatch globals in a running service. Corpus gains structured
+      expectations, full persona/format and source dates. Exact URL, numeric,
+      date, length and freshness checks reach real gates; copyright coverage is
+      limited to the existing title-reproduction/novelty contract. Missing or
+      fallback stages are inconclusive; completed real gate rejection remains
+      a measured outcome. Report cost/latency unknown unless measured; fixture-only label
+      persists. Real model strategy lift remains UNKNOWN until separate run.
+      Read consumers before implementation; expand scope only via coordinator.
+    test_commands:
+      - 'NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_agent_benchmark_pipeline.py tests/test_agent_benchmark.py tests/test_quality.py tests/test_verifier_source_context.py'
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    started_at: '2026-12-13T13:05:00+00:00'
+    updated_at: '2026-12-13T13:39:16+00:00'
+    completed_at: '2026-12-13T13:39:16+00:00'
+    evidence:
+      - 'CODE_VERIFIED: P50-F evaluator harness is consumed by P51-B scripted actual S4/S5 replay. Separate live-cluster online benchmark retains its budget requirements.'
+      - 'UNKNOWN: actual generation strategy quality and live lift; no paid calls authorized or made.'
+      - 'CODE_VERIFIED: corpus includes persona/format/source dates and structured expectations. Isolation belongs to test runtime; standalone service runner is not provided. Semantic strategy quality remains UNKNOWN.'
+      - 'RED: initial18 failed/1.14s; metadata22 failed19 passed/1.26s; reviewer stage/provenance3 failed47 passed/2.28s; time/arm/expected7 failed/1.41s; real tone critic1 failed2 passed/1.23s. Additional regression-summary REDs recorded in checkpoint.'
+      - 'TEST_VERIFIED: final required suite 150 passed, 0 failed, 0 skipped, 1 warning, 4.13s; 60 new pipeline tests. compileall/scoped diff/new-test Ruff exit 0.'
+      - 'TEST_VERIFIED by root: final required suite 150 passed, 0 failed, 1 warning, 4.77s; independent cross-review 150 passed, 0 failed, 1 warning, 4.22s.'
+      - 'CODE_VERIFIED: run_pipeline_replay -> run_offline_benchmark -> replay_pipeline_case -> actual S4 generate/verify -> S5 evaluate. Case time/arm/URLs bound; missing/fallback stages inconclusive; regression checks separate. 12 pairs, 120 checks, 0 regression failures.'
+      - 'UNKNOWN: real semantic quality and live strategy lift; scripted critics exercise contracts only. Current copyright coverage remains title reproduction/novelty, not full paragraph copying.'
+      - 'TEST_VERIFIED final: 4792 passed, 0 failed, 33 skipped, 4 xfailed, 2 warnings, 753.33s; native exit0, wall757.87s. Root read durable p51-final-full.log and p51-final-exit.json. compileall/JS/secret scan/diff-check exit0. No live proof.'
+    next_action: 'Full acceptance complete: 4792 passed, 0 failed, 753.33s. P52-A prepares paragraph-copy regression; paid/live evaluation and real strategy lift remain separate from scripted evidence.'
+
+  - id: P52-A
+    title: Detect substantial verbatim source-text reproduction in S5
+    description: >
+      The existing copyright gate compares body vocabulary with source titles,
+      so a copied source paragraph with a different title can pass. Extend the
+      existing consumer with bounded local text evidence from exact attached
+      URLs. This is an editorial reproduction signal, not a legal verdict.
+    priority: high
+    category: reliability
+    status: INTEGRATED
+    owner_role: Quality Engineer
+    owner_agent: copyright_detector
+    base_sha: 7f227590993d2aa5bdd8d9186547f213f210c7be
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/s5_quality/__init__.py
+      - tests/test_copyright_source_reproduction.py
+    depends_on: [P51-B]
+    blocked_by: []
+    p_refs: []
+    acceptance: >
+      Read current gate, RawItem readers and evaluate/gate_post consumers before
+      edits. RED shows a substantial copied prose span passes the current gate;
+      GREEN rejects it while keeping title-reproduction behavior. Normalize
+      case, whitespace and punctuation without concatenating different sources.
+      Tests cover paraphrases, short common facts/names/numbers/formulas and
+      unrelated or missing source text. Exact attached URL only; cap source
+      count, text bytes and detector work explicitly and test those bounds.
+      Ambiguous or unavailable text is UNKNOWN for the new detector, never a
+      fabricated originality score; existing gates still apply. Exercise actual
+      evaluate/gate_post and both online/offline draft provenance using offline
+      providers, temporary DB and fixed time. Citation alone is no waiver; quote
+      or licence exceptions need a separate typed contract. Do not weaken the
+      gate, composer or assertions. No schema, live collection or paid calls.
+    test_commands:
+      - 'NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_copyright_source_reproduction.py tests/test_quality.py tests/test_agent_benchmark_pipeline.py tests/test_offline_composer.py'
+      - '.venv/Scripts/python.exe -m compileall -q tgfarm/s5_quality tests/test_copyright_source_reproduction.py'
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    started_at: '2026-12-13T15:00:00+00:00'
+    updated_at: '2026-12-13T15:37:35+00:00'
+    completed_at: '2026-12-13T15:37:35+00:00'
+    evidence:
+      - 'CODE_VERIFIED: gate_copyright reads DraftPost.body and sources title, not RawItem.text; P51-B exercises only current title-reproduction/novelty behavior.'
+      - 'UNKNOWN: paragraph-copy detection and threshold calibration. Source paragraphs may lose boundaries in S1; use contiguous text evidence rather than global word overlap.'
+      - 'TEST_VERIFIED by root: independent combined 271 passed, 0 failed, 1 warning, 37.63s; full 4877 passed, 0 failed, 33 skipped, 4 xfailed, 2 warnings, 477.02s, native exit0. Durable p52-full.log and p52-exit.json read independently; wall480.59s. compileall/JS/secret scan/diff-check exit0; no live proof.'
+      - 'RED initial31 failed1 passed/14.03s; reviewer title2 failed/2.88s, Unicode1 failed3 passed/2.98s, token-boundary2 failed/2.39s.45 new tests; agent required158 passed/25.33s. Existing title gate preserved; detector thresholds/scan cost/live quality remain limited as documented.'
+    next_action: 'Local S5 detector integrated and full acceptance complete; calibrate thresholds separately. Missing text remains UNKNOWN; next coordinated work P53-A.'
+
+  - id: P52-B
+    title: Prepare nullable PostStat provenance schema on temporary databases
+    description: >
+      First storage-only subpackage of proposed P50-D. Add nullable identity
+      columns and a unique index through existing metadata/additive migration
+      consumers. Old rows retain unknown origin. Writers/readers are separate
+      coordinated packages; this change alone does not fix metric provenance.
+    priority: medium
+    category: reliability
+    status: INTEGRATED
+    owner_role: Data Engineer
+    owner_agent: provenance_storage
+    base_sha: 7f227590993d2aa5bdd8d9186547f213f210c7be
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/db/models.py
+      - tests/test_post_stat_provenance_schema.py
+    depends_on: [P51-A]
+    blocked_by: []
+    p_refs: []
+    acceptance: >
+      RED absence of nullable platform String32, collector String64,
+      material_key String256 and observed_day String10, with no Python or server
+      defaults. Unique Index uq_post_stats_material_collector_day spans platform,
+      material_key, collector, observed_day globally across post_id. Fresh and
+      populated legacy temporary DBs reach identical columns/index using
+      existing metadata/plan/apply consumers. Preserve exact old IDs, counters,
+      timestamps and NULL provenance. Duplicate legacy NULL rows remain valid;
+      duplicate fully known tuples conflict across owners; distinct tuple
+      components remain independent. Old constructor still yields NULL fields;
+      _scalar_defaults excludes them. Repeated migration adds zero columns and
+      leaves empty plan/data unchanged. Do not change bootstrap unless a
+      reproduced defect requires coordinator expansion. No writer fills these
+      columns yet; readers and learning remain unchanged/UNKNOWN. No production
+      access, startup, migration or process restart; deployment auto-migrates and
+      requires owner approval separately. No receipt FK or learning schema here.
+    test_commands:
+      - 'NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_post_stat_provenance_schema.py tests/test_bootstrap_partial_schema.py tests/test_scalar_defaults_contract.py tests/test_tg_post_stats_collection.py tests/test_dzen_analytics.py tests/test_attribution_platform_scope.py'
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    started_at: '2026-12-13T15:00:00+00:00'
+    updated_at: '2026-12-13T15:37:35+00:00'
+    completed_at: '2026-12-13T15:37:35+00:00'
+    evidence:
+      - 'CODE_VERIFIED: plan_additive_migrations consumes metadata columns and indexes; nullable no-default fields preserve historical unknown values.'
+      - 'UNKNOWN: full provenance fix; old daily upserts/readers can overwrite or mix future known rows, so new writers must wait for coordinated consumer integration.'
+      - 'TEST_VERIFIED by root: independent combined 271 passed, 0 failed, 1 warning, 37.63s; full 4877 passed, 0 failed, 33 skipped, 4 xfailed, 2 warnings, 477.02s, native exit0. Durable p52-full.log and p52-exit.json read independently; wall480.59s. compileall/JS/secret scan/diff-check exit0; no live proof.'
+      - 'RED28 failed2 passed/10.53s; schema30 passed/7.53s; root required59 passed/15.16s. Fresh/legacy temporary DB only; old values and NULL provenance preserved; bootstrap unchanged and writers not enabled.'
+    next_action: 'Storage preparation integrated; P53-A starts validated identity contract. Known writers wait for P53 reader/cache safety; production rollout requires owner action.'
+
+  - id: P52-C
+    title: Integrate source reproduction measurement into pipeline replay evidence
+    description: >
+      S5 now emits a deterministic source_reproduction score while copyright
+      remains its rejection gate. The replay validator must recognize the new
+      measured score without accepting arbitrary score names or failed gates.
+    priority: high
+    category: reliability
+    status: INTEGRATED
+    owner_role: Integration Engineer
+    owner_agent: coordinator
+    base_sha: 7f227590993d2aa5bdd8d9186547f213f210c7be
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/agents/benchmark.py
+      - tests/test_agent_benchmark_pipeline.py
+    depends_on: [P51-B]
+    blocked_by: []
+    p_refs: []
+    acceptance: >
+      RED validates legitimate source_reproduction score evidence from actual
+      S5 replay. GREEN accepts the measured score only, retains strict finite
+      numeric checks and rejects arbitrary keys and source_reproduction as a
+      failed gate. Existing 12-pair corpus and expectations remain unchanged.
+      Offline fixture evidence cannot become semantic or live proof.
+    test_commands:
+      - 'NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_agent_benchmark_pipeline.py tests/test_agent_benchmark.py tests/test_copyright_source_reproduction.py tests/test_quality.py'
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    started_at: '2026-12-13T15:07:00+00:00'
+    updated_at: '2026-12-13T15:37:35+00:00'
+    completed_at: '2026-12-13T15:37:35+00:00'
+    evidence:
+      - 'CODE_VERIFIED: P52-A required slice exposes strict replay score-key rejection for new source_reproduction measurement; no corpus expectations changed.'
+      - 'TEST_VERIFIED by root: independent combined 271 passed, 0 failed, 1 warning, 37.63s; full 4877 passed, 0 failed, 33 skipped, 4 xfailed, 2 warnings, 477.02s, native exit0. Durable p52-full.log and p52-exit.json read independently; wall480.59s. compileall/JS/secret scan/diff-check exit0; no live proof.'
+      - 'RED10 failed60 deselected/1.70s; strict score-only allowlist retains copyright failed gate, rejects unknown keys/nonfinite and nonnumeric values; corpus expectations unchanged.'
+    next_action: 'Replay score integration accepted with full4877 passed. No semantic or live quality inference; subsequent benchmark extension requires a measured contract.'
+
+  - id: P53-A
+    title: Define validated metric provenance and whole-snapshot selection
+    description: "Proposed coordinated P50-D follow-up from read-only consumer audit; actual implementation and trusted metric provenance remain UNKNOWN."
+    priority: high
+    category: reliability
+    status: ACCEPTED
+    owner_role: Data Engineer
+    owner_agent: p53_identity
+    base_sha: 7f227590993d2aa5bdd8d9186547f213f210c7be
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/s8_analytics/measurement_provenance.py
+      - tests/test_measurement_provenance.py
+    depends_on: [P52-B]
+    blocked_by: []
+    p_refs: []
+    acceptance: "Classify all-NULL legacy as UNKNOWN; reject partial or invalid identities from trusted cohorts. Validate canonical material, versioned collector and successful observation UTC day against timestamp; select entire snapshot by collected_at then id. Define collector/version precedence or one whole latest snapshot per material/day, never double publication counts across collectors. Never compose per-counter maxima or recover historical provenance from mutable channel settings. New helper is a dependency contract, not a completed consumer integration."
+    test_commands:
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_measurement_provenance.py tests/test_post_stat_provenance_schema.py"
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: ACCEPTED
+    retry_count: 0
+    attempt_limit: 2
+    started_at: '2026-12-13T15:45:00+00:00'
+    updated_at: '2026-12-13T16:00:36+00:00'
+    completed_at: '2026-12-13T16:00:36+00:00'
+    evidence:
+      - 'CODE_VERIFIED: static consumer audit found post_id-only upserts/latest selection and legacy metric-derived caches; no live origin inferred.'
+      - 'TEST_VERIFIED: RED missing module collection1error/1.09s; agent116passed/9.33s; root independently read new code/tests and required116passed/0failed/0skipped/9.93s. Pure stored-identity validation only; consumers not yet integrated.'
+    next_action: 'Integrate accepted helper with primary receipt and global ownership checks in P53-B; helper alone is not a completed provenance repair.'
+
+  - id: P53-B
+    title: Separate trusted analytics cohorts from legacy display aggregates
+    description: "Primary whole-snapshot readers integrated and accepted; full P53 reader suite is GREEN. Legacy display stays UNKNOWN."
+    priority: high
+    category: reliability
+    status: INTEGRATED
+    owner_role: Data Engineer
+    owner_agent: coordinator
+    base_sha: 7f227590993d2aa5bdd8d9186547f213f210c7be
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/s8_analytics/__init__.py
+      - tgfarm/s8_analytics/formats.py
+      - tgfarm/s8_analytics/portfolio.py
+      - tests/test_analytics_metric_provenance.py
+      - tests/test_format_metric_provenance.py
+      - tests/test_post_metric_rate_validity.py
+      - tests/test_format_evidence_staleness.py
+      - tests/test_format_performance_planner.py
+      - tests/test_unmeasured_format_rate.py
+      - tests/test_s8_metric_honesty.py
+      - tests/test_dzen_analytics.py
+    depends_on: [P53-A]
+    blocked_by: []
+    p_refs: []
+    acceptance: "Reach recent_metrics, format performance, portfolio and ChannelStat cache producer. API cache reporting is P53-D. Known rows require matching target platform and canonical material. Unknown legacy display totals stay explicitly separate; trusted decisions cannot consume them. Select one whole snapshot with deterministic tie break, never sum snapshots or maximize counters independently. Preserve measured zero versus missing, batching and existing publication evidence."
+    test_commands:
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_analytics_metric_provenance.py tests/test_format_metric_provenance.py tests/test_analytics_measured_denominator.py tests/test_format_performance.py tests/test_format_planner_history.py"
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    started_at: '2026-12-13T15:24:00+00:00'
+    updated_at: '2026-12-13T19:15:00+00:00'
+    completed_at: '2026-12-13T19:15:00+00:00'
+    evidence:
+      - 'CODE_VERIFIED: static consumer audit found post_id-only upserts/latest selection and legacy metric-derived caches; no live origin inferred.'
+      - 'TEST_VERIFIED: root312passed/42.54s; daily stale-cache RED4failed1passed/6.06s before repair, root29passed/16.00s and independent expanded B/D207passed/0failed/68.88s. Publication count preserved, counters trusted-only, empty cohort clears stale ERR/ER.'
+      - 'TEST_VERIFIED: four migrated fixtures86passed/83.04s; Dzen fixture+deterministic sampling210passed/2.90s. Registry isolation RED8passed13errors/4.69s ->38passed/4.51s; root combined327passed/0failed/128.87s. Full P53 pending.'
+      - 'TEST_VERIFIED: focused B reader suite60passed/0failed/2.36s; ordered B/C/E integration430passed/0failed/1warning/132.97s. Whole-snapshot selection, trusted/legacy split, daily cache and deterministic sampling remain covered.'
+      - 'TEST_VERIFIED: frozen P53 reader full suite5140passed/0failed33skipped4xfailed2warnings/678.13s, native exit0; wrapper wall682.27s.'
+    next_action: 'B accepted and full reader suite GREEN. Global scans/live latency UNKNOWN; writer packages remain owner-gated.'
+
+  - id: P53-C
+    title: Report known legacy and invalid metric coverage independently
+    description: "Origin-aware diagnostics and isolated known/legacy denominator fixtures accepted; primary post coverage stays separate from trusted destination materials. Global P53 full acceptance is pending other packages."
+    priority: high
+    category: reliability
+    status: INTEGRATED
+    owner_role: Data Engineer
+    owner_agent: coordinator
+    base_sha: 7f227590993d2aa5bdd8d9186547f213f210c7be
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/s8_analytics/attribution.py
+      - tgfarm/s8_analytics/coverage.py
+      - tgfarm/s8_analytics/freshness.py
+      - tgfarm/s8_analytics/dzen_web.py
+      - tests/test_metrics_diagnostic_provenance.py
+      - tests/test_metrics_evidence_denominators.py
+    depends_on: [P53-A, P53-B]
+    blocked_by: []
+    p_refs: []
+    acceptance: "Known diagnostics including Dzen metrics_status use stored origin and material rather than owning channel platform; legacy channel grouping is explicitly inferred UNKNOWN. Raw totals equal disjoint known legacy invalid counts. Duplicate receipts do not multiply materials or metric ownership. Unknown and orphan measurements cannot inflate verified coverage. Preserve empty denominator None and fixed-time freshness contracts. Only diagnostic Dzen reads change here; writer changes belong to later P53-G."
+    test_commands:
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_metrics_diagnostic_provenance.py tests/test_metrics_coverage.py tests/test_metrics_freshness.py tests/test_w24m_attribution.py tests/test_dzen_material_dedup.py tests/test_metrics_evidence_denominators.py"
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    started_at: '2026-12-13T18:48:41+00:00'
+    updated_at: '2026-12-13T19:00:00+00:00'
+    completed_at: '2026-12-13T19:00:00+00:00'
+    evidence:
+      - 'CODE_VERIFIED: static consumer audit found post_id-only upserts/latest selection and legacy metric-derived caches; no live origin inferred.'
+      - 'TEST_VERIFIED: initial required78passed/65.63s missed probe defects. RED3failed1passed/8.09s; expanded191passed/0failed/85.94s after primary numerator, stored TG attribution and two-session freshness repair. Origin-aware raw/material counters remain separate.'
+      - 'TEST_VERIFIED: final population reason RED1failed/1.49s; agent88passed/37.91s, root final53passed/0failed/35.57s. Root combined C/E/UI327passed/128.87s before final reason text. Full P53 pending; production full-scan latency/live UNKNOWN.'
+      - 'TEST_VERIFIED: first completed full P53 RED5104passed36failed33skipped4xfailed2warnings/995.64s, native1. Ten denominator fixture failures belong here; NULL-origin planner refusal and provenance-platform empty-farm isolation require strict test migration.'
+      - 'TEST_VERIFIED: denominator migration RED9failed23passed/1.74s; agent32passed/0failed/1.71s; root combined diagnostic/coverage/freshness/attribution/Dzen/material/denominator slice115passed/0failed/1warning/35.84s. Diff-check and queue96/0 passed. Legacy raw display preserved; only known supported identity steers planner.'
+      - 'TEST_VERIFIED: P53 final full reader suite5140passed/0failed33skipped4xfailed2warnings/678.13s, native0; wrapper wall682.27s.'
+    next_action: 'C accepted and full reader suite GREEN. Production full-scan latency/live and writer behavior remain UNKNOWN.'
+
+  - id: P53-D
+    title: Bind API and direct metric consumers to primary material
+    description: "Shared primary selectors reach actual API and direct consumers; UI distinguishes primary and destination counts. Full acceptance pending."
+    priority: high
+    category: reliability
+    status: INTEGRATED
+    owner_role: Data Engineer
+    owner_agent: coordinator
+    base_sha: 7f227590993d2aa5bdd8d9186547f213f210c7be
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/style.py
+      - tgfarm/distribution.py
+      - tgfarm/api.py
+      - tests/test_metric_provenance_consumers.py
+      - tgfarm/ui/app.js
+      - tests/test_metric_coverage_ui.py
+    depends_on: [P53-A, P53-B]
+    blocked_by: []
+    p_refs: []
+    acceptance: "Actual API detail, preview, _post_trace and ChannelStat-derived dashboard, distribution candidate selection and style reader select correct primary platform/material snapshot. Foreign crosspost never replaces primary metric; legacy compatibility display and pre-existing ChannelStat caches have explicit UNKNOWN provenance/counts. Trusted selection uses validated known cohort. Review API additive reporting contract before RED tests. Do not claim style steering integration where no production consumer exists."
+    test_commands:
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_metric_provenance_consumers.py tests/test_style.py tests/test_distribution.py tests/test_pipeline.py"
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    started_at: '2026-12-13T15:24:00+00:00'
+    updated_at: '2026-12-13T19:15:00+00:00'
+    completed_at: '2026-12-13T19:15:00+00:00'
+    evidence:
+      - 'CODE_VERIFIED: static consumer audit found post_id-only upserts/latest selection and legacy metric-derived caches; no live origin inferred.'
+      - 'TEST_VERIFIED: agent140passed/38.08s + expanded127passed/59.86s; root D/B161passed/62.78s, independent final B/D207passed/68.88s. Shared selector reaches API detail/list/preview/trace/dashboard and distribution/style; old ChannelStat cache explicitly UNKNOWN.'
+      - 'TEST_VERIFIED: actual Node renderer RED3failed2passed/1.13s ->48passed/0failed/10.76s. Primary measured_published separated from destination counts/trusted materials, measured-zero versus missing preserved. Browser/live and all-history cost UNKNOWN; style has no proved production steering consumer.'
+      - 'TEST_VERIFIED: P53 final full reader suite5140passed/0failed33skipped4xfailed2warnings/678.13s, native0; wrapper wall682.27s.'
+    next_action: 'D accepted and full reader suite GREEN. Browser/live behavior and all-history latency UNKNOWN; writers remain owner-gated.'
+
+  - id: P53-E
+    title: Version metric-derived learning at producers and actual readers
+    description: "Versioned metric lessons and actual S3/S4/S7 reader gates integrated and accepted; strict sample/subset validation and UNKNOWN reporting. Full reader suite GREEN."
+    priority: high
+    category: reliability
+    status: INTEGRATED
+    owner_role: Data Engineer
+    owner_agent: coordinator
+    base_sha: 7f227590993d2aa5bdd8d9186547f213f210c7be
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/s12_learning/__init__.py
+      - tgfarm/s3_router/__init__.py
+      - tgfarm/s4_generation/__init__.py
+      - tgfarm/s7_publish/__init__.py
+      - tests/test_metric_lesson_provenance.py
+      - tests/test_learning.py
+      - tests/test_s12_format_lessons.py
+      - tests/test_s4_durable_format_lessons.py
+      - tests/test_mistake_lesson_consumer.py
+      - tests/test_nullable_quality_consumers.py
+      - tests/test_lesson_readers.py
+      - tests/test_horizon2.py
+      - tests/test_evidence_gated_format_lessons.py
+      - tests/test_s12_learning_cost.py
+      - tests/test_s12_mistake_recency.py
+      - tests/test_s12_mistake_window.py
+    depends_on: [P53-B]
+    blocked_by: []
+    p_refs: []
+    acceptance: "Persist cohort and provenance version for metric-derived lessons. Actual angle hook slot format and direct tactic/mistake consumers reject stale or legacy metric caches even when current known cohort is empty. Cover direct S3 angle_performance(14) path as well as cached weights. Preserve operational and gate-failure mistakes. Exercise S3/S4/S7 seams plus lesson APIs; absent metrics cannot masquerade as training evidence."
+    test_commands:
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_metric_lesson_provenance.py tests/test_learning.py tests/test_s12_format_lessons.py tests/test_s4_durable_format_lessons.py tests/test_mistake_lesson_consumer.py tests/test_gate_failure_learning.py tests/test_evidence_gated_format_lessons.py tests/test_s12_learning_cost.py tests/test_s12_mistake_recency.py tests/test_s12_mistake_window.py"
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    started_at: '2026-12-13T18:48:41+00:00'
+    updated_at: '2026-12-13T19:15:00+00:00'
+    completed_at: '2026-12-13T19:15:00+00:00'
+    evidence:
+      - 'CODE_VERIFIED: static consumer audit found post_id-only upserts/latest selection and legacy metric-derived caches; no live origin inferred.'
+      - 'TEST_VERIFIED: initialRED18failed/3.67s, required79passed/35.13s; independent109passed/116.34s. Version/cohort/material marker enforced at S12 producers and actual S3/S4/S7 readers, operational failures preserved.'
+      - 'TEST_VERIFIED: cached measured30 versus materials/sample3 RED50failed4passed/3.68s ->163passed/115.68s. Actual malformed-count reader RED9failed/6.05s ->final119passed/0failed/23.24s. Invalid subsets remain UNKNOWN, S4 refuses with provenance_unknown; root combined327passed/128.87s. Full P53 pending.'
+      - 'TEST_VERIFIED: first completed full P53 RED5104passed36failed33skipped4xfailed2warnings/995.64s, native1.26E failures:18legacy fixture,5global operational residue,3cost/recency/window fixtures. Agent focused RED21failed103passed/2.70s before test-only repair.'
+      - 'TEST_VERIFIED: fixture repair focused124passed/0failed/1warning/6.25s; root independent E+B+C ordered slice430passed/0failed/1warning/132.97s and D API/UI slice145passed/0failed/1warning/26.02s. Five test files only; compileall/diff-check clean. Trusted identities, raw legacy display and operational mistakes remain separately asserted.'
+      - 'TEST_VERIFIED: P53 final full reader suite5140passed/0failed33skipped4xfailed2warnings/678.13s, native0; wrapper wall682.27s.'
+    next_action: 'E accepted and full reader suite GREEN. Writer collection remains a separate owner-gated package.'
+
+  - id: P53-F
+    title: Write exact Telegram observation identity after reader safety
+    description: "Recovered by the coordinator after the previous executor ended; offline acceptance is running. Production rollout remains owner-gated."
+    priority: high
+    category: reliability
+    status: RUNNING
+    owner_role: Data Engineer
+    owner_agent: coordinator
+    base_sha: 7f227590993d2aa5bdd8d9186547f213f210c7be
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/tg_sync.py
+      - tgfarm/tguser/__init__.py
+      - tests/test_tg_metric_provenance.py
+      - tests/test_tg_post_stats_collection.py
+    depends_on: [P53-A, P53-B, P53-C, P53-D, P53-E]
+    blocked_by: []
+    p_refs: []
+    acceptance: "Known TG material uses the persisted Post chat/message receipt ahead of mutable Channel configuration; capture that pair before await and refuse the write if Post ownership or identity changes before persistence. Verify the Telegram response peer and positive message ID against the exact request pair. Successful observation UTC day scopes upsert by full platform material collector day tuple; never match or overwrite legacy NULL rows. Same tuple different post owner fails without reassignment. Same-day writes refresh the whole snapshot; next UTC day creates an observation even with unchanged counters. Channel-only compatibility remains UNKNOWN and appends a NULL-identity row without stamping Post. Tests isolate temporary DB and responses, with no live collection."
+    test_commands:
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_tg_metric_provenance.py tests/test_tg_post_stats_collection.py tests/test_telegram_metrics_platform_scope.py"
+    review_status: PENDING
+    integration_status: NOT_INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    started_at: '2026-12-13T19:40:00+00:00'
+    updated_at: '2026-12-14T08:15:00+00:00'
+    completed_at: null
+    evidence:
+      - 'CODE_VERIFIED: static consumer audit found post_id-only upserts/latest selection and legacy metric-derived caches; no live origin inferred.'
+    next_action: 'Implement strict RED cases for persisted Post receipt precedence/immutable await pair/response peer and exact day tuple; repair only test_tg_sync/post_stats paths after valid identities fail. Production live writes remain owner-gated.'
+
+  - id: P53-G
+    title: Write verified Dzen and VK identities with scoped daily updates
+    description: "Proposed coordinated P50-D follow-up from read-only consumer audit; actual implementation and trusted metric provenance remain UNKNOWN."
+    priority: high
+    category: reliability
+    status: BACKLOG
+    owner_role: Data Engineer
+    owner_agent: null
+    base_sha: 7f227590993d2aa5bdd8d9186547f213f210c7be
+    worktree: null
+    branch: main
+    allowed_paths:
+      - tgfarm/s8_analytics/dzen_web.py
+      - tgfarm/s8_analytics/vk_stats.py
+      - tgfarm/s8_analytics/__init__.py
+      - tests/test_dzen_metric_provenance.py
+      - tests/test_vk_metric_provenance.py
+      - tests/test_vk_stats_failure_status.py
+    depends_on: [P53-F]
+    blocked_by: []
+    p_refs: []
+    acceptance: "Dzen canonical verified URL and globally unambiguous ownership required; title-only guess cannot establish known provenance. VK verifies full returned owner_id and post id against receipt rather than current settings. Same-day scoped latest update and next-day refresh replace append-on-change; legacy untouched and cross-owner collision refused. Preserve generic record_post_stat compatibility for synthetic UNKNOWN writes. Review Dzen publisher twin without importing browser stack. No production access or network collection."
+    test_commands:
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_dzen_metric_provenance.py tests/test_vk_metric_provenance.py tests/test_vk_stats_failure_status.py tests/test_dzen_metrics_matching.py tests/test_dzen_analytics.py tests/test_vk_stats_window.py"
+    review_status: PENDING
+    integration_status: NOT_INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    started_at: null
+    updated_at: '2026-12-13T15:24:00+00:00'
+    completed_at: null
+    evidence:
+      - 'CODE_VERIFIED: static consumer audit found post_id-only upserts/latest selection and legacy metric-derived caches; no live origin inferred.'
+    next_action: 'After P53-F and full reader acceptance, add RED for exact Dzen canonical receipt ownership and VK owner_id/post_id receipt pair. Audit title fallback as UNKNOWN; no live collection.'

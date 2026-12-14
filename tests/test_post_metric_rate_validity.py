@@ -102,8 +102,15 @@ def _publish(public_id, *, channel_id="rates", hour=12, angle="unknown", hook_st
         )
         session.add(post)
         session.flush()
+        post.tg_chat_id = -100901
+        post.tg_message_id = post.id
         if counts is not None:
-            session.add(PostStat(post_id=post.id, **counts))
+            observed = datetime.now(UTC)
+            session.add(PostStat(
+                post_id=post.id, platform="telegram", collector="tg_mtproto_v1",
+                material_key=f"tg:{post.tg_chat_id}:{post.id}",
+                observed_day=observed.date().isoformat(), collected_at=observed, **counts,
+            ))
 
 
 @pytest.fixture
@@ -149,10 +156,14 @@ def test_fleet_and_channel_er_ignore_undefined_rates_without_changing_counts_or_
     assert by_channel["rates"] == {
         "channel_id": "rates", "posts": 8, "measured": 7, "unmeasured_posts": 1,
         "views_total": 150, "avg_views": 21.4286, "avg_er": 0.05,
+        "provenance": {"version": "metric-provenance-v1", "status": "UNKNOWN",
+                       "trusted_posts": 7, "legacy_posts": 0, "invalid_snapshots": 0},
     }
     assert by_channel["unknown"] == {
         "channel_id": "unknown", "posts": 2, "measured": 1, "unmeasured_posts": 1,
         "views_total": 0, "avg_views": 0.0, "avg_er": None,
+        "provenance": {"version": "metric-provenance-v1", "status": "UNKNOWN",
+                       "trusted_posts": 1, "legacy_posts": 0, "invalid_snapshots": 0},
     }
 
 
@@ -175,7 +186,13 @@ def test_defined_rates_do_not_require_measured_flag_but_hourly_evidence_does(mon
     assert report.measured_7d == 0
     assert report.avg_views is None
     assert (report.avg_er, report.avg_ctr, report.avg_read_rate) == (0.1, 0.1, 0.5)
-    assert report.by_angle == {"news": 0.05}
+    # A defined scalar rate is compatibility display, not trusted decision evidence.
+    assert report.by_angle == {}
+    assert report.best_angle is None
+    assert report.provenance == {
+        "version": "metric-provenance-v1", "status": "UNKNOWN",
+        "trusted_posts": 0, "legacy_posts": 0, "invalid_snapshots": 0,
+    }
     assert report.by_hour == {}
     assert report.best_hour is None
     fleet = s8_analytics.fleet_summary()
@@ -211,9 +228,15 @@ def test_angle_and_hook_quality_can_exist_without_er_and_ctr_can_be_absent(perfo
              counts={"views": 100, "reactions": 100})
     report = performance(14, "rates")
     assert report == {
-        "mixed": {"n": 4, "er": 0.05, "ctr": 0.0667, "quality": 0.025},
-        "feed-only": {"n": 1, "er": None, "ctr": 0.0, "quality": 0.0},
-        "views-only": {"n": 1, "er": 0.0, "ctr": None, "quality": 0.0},
+        "mixed": {"n": 4, "er": 0.05, "ctr": 0.0667, "quality": 0.025,
+                  "provenance": {"version": "metric-provenance-v1",
+                                 "cohort": "trusted_primary", "materials": 4}},
+        "feed-only": {"n": 1, "er": None, "ctr": 0.0, "quality": 0.0,
+                      "provenance": {"version": "metric-provenance-v1",
+                                     "cohort": "trusted_primary", "materials": 1}},
+        "views-only": {"n": 1, "er": 0.0, "ctr": None, "quality": 0.0,
+                       "provenance": {"version": "metric-provenance-v1",
+                                      "cohort": "trusted_primary", "materials": 1}},
     }
 
 
@@ -222,16 +245,26 @@ def test_holdout_keeps_published_count_but_averages_only_defined_quality(_mixed_
     _publish("holdout-snapshot-zero", variant="holdout", counts={})
     _publish("zero-variant", variant="zero", counts={"impressions": 100})
     assert s8_analytics.holdout_report() == {
-        "a": {"n": 8, "quality": 0.0167, "views": 18.8},
-        "holdout": {"n": 2, "quality": None, "views": 0.0},
-        "zero": {"n": 1, "quality": 0.0, "views": 0.0},
+        "a": {"n": 8, "quality": 0.0167, "views": 18.8,
+              "trusted_measured": 7, "trusted_views": 21.4, "trusted_quality": 0.0167,
+              "provenance": {"version": "metric-provenance-v1", "status": "UNKNOWN",
+                             "trusted_posts": 7, "legacy_posts": 0, "invalid_snapshots": 0}},
+        "holdout": {"n": 2, "quality": None, "views": 0.0,
+                    "trusted_measured": 1, "trusted_views": 0.0, "trusted_quality": None,
+                    "provenance": {"version": "metric-provenance-v1", "status": "UNKNOWN",
+                                   "trusted_posts": 1, "legacy_posts": 0, "invalid_snapshots": 0}},
+        "zero": {"n": 1, "quality": 0.0, "views": 0.0,
+                 "trusted_measured": 1, "trusted_views": 0.0, "trusted_quality": 0.0,
+                 "provenance": {"version": "metric-provenance-v1", "status": "known",
+                                "trusted_posts": 1, "legacy_posts": 0, "invalid_snapshots": 0}},
     }
 
 
 @pytest.mark.parametrize("counts", [{"views": 30, "reactions": 3}, {"impressions": 100}])
 def test_slots_require_measurement_even_when_direct_constructor_defines_quality(monkeypatch, counts):
     unmeasured = _metric(**counts)
-    measured = _metric(measured=True, **counts)
+    measured = _metric(measured=True, trusted=True, provenance="metric-provenance-v1",
+                       platform="telegram", material_key="tg:-100901:1", **counts)
     unmeasured.published_at = unmeasured.published_at.replace(hour=1)
     measured.published_at = measured.published_at.replace(hour=2)
     assert unmeasured.quality == measured.quality  # Scalar rates do not require a snapshot flag.
@@ -253,13 +286,16 @@ def test_slot_performance_excludes_none_quality_even_with_thirty_views(monkeypat
     """DEFECT 1: a metric whose quality is None must never enter the slot sample,
     even when views>=30 clears the distribution threshold. Absence is not a zero:
     the hour it sits in must not appear, and no 0.0 may be fabricated for it."""
-    absent = _metric(measured=measured, views=30, impressions=100, opens=-1)
+    absent = _metric(measured=measured, trusted=True, provenance="metric-provenance-v1",
+                     platform="telegram", material_key="tg:-100901:1",
+                     views=30, impressions=100, opens=-1)
     absent.published_at = absent.published_at.replace(hour=1)
     # ctr=-0.01 (a non-zero numerator over a positive denominator) but read_rate
     # is undefined (opens<=0), so the feed quality is None, not a measured zero.
     assert absent.quality is None
     assert absent.views >= 30
-    real = _metric(measured=True, views=30, reactions=3)
+    real = _metric(measured=True, trusted=True, provenance="metric-provenance-v1",
+                   platform="telegram", material_key="tg:-100901:2", views=30, reactions=3)
     real.published_at = real.published_at.replace(hour=2)
     assert real.quality == 0.1
     monkeypatch.setattr(s8_analytics, "recent_metrics", lambda days: [absent, real])

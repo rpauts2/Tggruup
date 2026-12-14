@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from urllib.parse import urlparse
 
-from sqlalchemy import select
+from sqlalchemy import LargeBinary, cast, func, select
 
 from tgfarm.config import Persona, get_config
 from tgfarm.core.logging import get_logger
@@ -505,6 +505,130 @@ def gate_redundancy(draft: DraftPost, persona: Persona) -> GateOutcome:
 
 COPYRIGHT_TITLE_REPRODUCTION = 0.7
 COPYRIGHT_NOVELTY = 0.25
+# Conservative editorial signal, not an originality percentage or legal verdict.
+# Fixed windows avoid quadratic longest-common-substring work. UTF-8 prefixes
+# are bounded before tokenization; SQL returns bounded bytes, never whole blobs.
+COPYRIGHT_SPAN_WORDS = 40
+COPYRIGHT_SPAN_CHARS = 200
+COPYRIGHT_SPAN_DISTINCT_WORDS = 16
+COPYRIGHT_MAX_SOURCES = 3
+COPYRIGHT_MAX_URL_CHARS = 2048
+COPYRIGHT_MAX_SOURCE_BYTES = 32_768
+COPYRIGHT_MAX_DRAFT_BYTES = 32_768
+COPYRIGHT_MAX_TOKENS = 8192
+COPYRIGHT_MAX_WINDOWS = 30_000
+_COPYRIGHT_UNKNOWN = "copyright_source_text: UNKNOWN"
+
+
+def _copyright_words(
+    text: str, byte_limit: int, *, truncated: bool = False,
+) -> tuple[list[str], bool]:
+    # Slicing before encoding matters for a hostile/malformed multi-MB draft.
+    prefix = text[:byte_limit]
+    encoded = prefix.encode("utf-8")
+    incomplete = truncated or len(text) > len(prefix) or len(encoded) > byte_limit
+    bounded = encoded[:byte_limit].decode("utf-8", errors="ignore").casefold()
+    # A byte/character prefix may end inside a lexical token. Its visible tail
+    # is not evidence for a shorter word; discard it without a proven boundary.
+    if incomplete:
+        bounded = re.sub(r"[^\W_]+$", "", bounded, flags=re.UNICODE)
+    words = re.findall(r"[^\W_]+", bounded, flags=re.UNICODE)
+    incomplete = incomplete or len(words) > COPYRIGHT_MAX_TOKENS
+    return words[:COPYRIGHT_MAX_TOKENS], incomplete
+
+
+def _source_reproduction(draft: DraftPost) -> GateOutcome:
+    """Inspect exact local archive identities; uninspected evidence stays UNKNOWN.
+
+    Each URL must map to exactly one archived row. A duplicate, even with equal
+    text, has no version-binding contract and cannot be selected arbitrarily.
+    We inspect a prefix only; a found span is evidence even with an unseen tail,
+    but a missing match in partial evidence is never advertised as a full check.
+    Hook, body and CTA are separate prose fields: spans crossing their boundary
+    are outside this detector's contract, as are paraphrases and sub-threshold
+    quotations. A score of one means only that no qualifying window was found.
+    """
+    unknown: str | None = None
+    urls: list[str] = []
+    if len(draft.sources) > COPYRIGHT_MAX_SOURCES:
+        unknown = "source bounds exceeded"
+    for source in draft.sources[:COPYRIGHT_MAX_SOURCES]:
+        url = source.get("url", "")
+        if not url or len(url) > COPYRIGHT_MAX_URL_CHARS:
+            unknown = unknown or "source bounds exceeded"
+        elif url not in urls:
+            urls.append(url)
+    if not urls:
+        unknown = unknown or "missing source text"
+
+    prose: list[list[str]] = []
+    budget = COPYRIGHT_MAX_DRAFT_BYTES
+    for part in (draft.hook, draft.body, draft.cta or ""):
+        words, incomplete = _copyright_words(part, budget)
+        # Account for all bytes inspected across fields, not a per-field cap.
+        used = len(part[:budget].encode("utf-8"))
+        budget = max(0, budget - used)
+        if incomplete:
+            unknown = unknown or "text bounds exceeded"
+        prose.append(words)
+
+    work = 0
+    with session_scope() as session:
+        for url in urls:
+            rows = session.execute(
+                select(func.substr(cast(RawItem.text, LargeBinary), 1,
+                                   COPYRIGHT_MAX_SOURCE_BYTES + 1))
+                .where(RawItem.url == url).limit(2)
+            ).all()
+            if len(rows) > 1:
+                unknown = unknown or "ambiguous source text"
+                continue
+            if not rows or not rows[0][0]:
+                unknown = unknown or "missing source text"
+                continue
+            raw = rows[0][0]
+            decoded = raw[:COPYRIGHT_MAX_SOURCE_BYTES].decode("utf-8", errors="ignore")
+            if not decoded.strip():
+                unknown = unknown or (
+                    "text bounds exceeded" if len(raw) > COPYRIGHT_MAX_SOURCE_BYTES
+                    else "missing source text"
+                )
+                continue
+            source_words, incomplete = _copyright_words(
+                decoded, COPYRIGHT_MAX_SOURCE_BYTES,
+                truncated=len(raw) > COPYRIGHT_MAX_SOURCE_BYTES,
+            )
+            if len(raw) > COPYRIGHT_MAX_SOURCE_BYTES or incomplete:
+                unknown = unknown or "text bounds exceeded"
+            windows: set[tuple[str, ...]] = set()
+            width = COPYRIGHT_SPAN_WORDS
+            for index in range(max(0, len(source_words) - width + 1)):
+                if work >= COPYRIGHT_MAX_WINDOWS:
+                    unknown = unknown or "detector work bounds exceeded"
+                    break
+                work += 1
+                window = tuple(source_words[index:index + width])
+                alpha = [word for word in window if word.isalpha() and len(word) >= 3]
+                if (len(set(alpha)) >= COPYRIGHT_SPAN_DISTINCT_WORDS
+                        and len(alpha) >= width // 2
+                        and len(" ".join(window)) >= COPYRIGHT_SPAN_CHARS):
+                    windows.add(window)
+            for words in prose:
+                for index in range(max(0, len(words) - width + 1)):
+                    if work >= COPYRIGHT_MAX_WINDOWS:
+                        unknown = unknown or "detector work bounds exceeded"
+                        break
+                    work += 1
+                    if tuple(words[index:index + width]) in windows:
+                        return GateOutcome(
+                            False, "copyright",
+                            f"at least {width} consecutive words of source prose reproduced; "
+                            "rewrite from the evidence instead of copying the passage",
+                            scores={"source_reproduction": 0.0},
+                        )
+    if unknown:
+        return GateOutcome(True, issues=[f"{_COPYRIGHT_UNKNOWN} ({unknown})"])
+    return GateOutcome(True, scores={"source_reproduction": 1.0})
 
 
 def gate_copyright(draft: DraftPost, persona: Persona) -> GateOutcome:
@@ -534,7 +658,11 @@ def gate_copyright(draft: DraftPost, persona: Persona) -> GateOutcome:
                 f"{reproduced:.0%} of a source headline is reproduced and the body "
                 f"adds only {novelty:.0%} new vocabulary",
             )
-    return GateOutcome(True, scores={"copyright": 1.0})
+    reproduction = _source_reproduction(draft)
+    if not reproduction.passed:
+        return reproduction
+    return GateOutcome(True, scores={"copyright": 1.0, **(reproduction.scores or {})},
+                       issues=reproduction.issues)
 
 
 def gate_uniqueness(draft: DraftPost, persona: Persona, *, exclude_public_id: str = "") -> GateOutcome:
@@ -876,17 +1004,19 @@ async def evaluate(
 ) -> QualityReport:
     scores: dict[str, float] = {}
     review_provenance: dict[str, str] = {}
+    issues: list[str] = []
 
     for gate in CHEAP_GATES + MEDIUM_GATES:
         outcome = gate(draft, persona)
+        if outcome.issues:
+            issues.extend(outcome.issues)
         if not outcome.passed:
             return QualityReport(
                 passed=False, gate=outcome.gate, reason=outcome.reason,
-                scores=scores, review_provenance=review_provenance,
+                scores=scores, issues=issues, review_provenance=review_provenance,
             )
         scores.update(outcome.scores or {})
 
-    issues: list[str] = []
     for gate in ASYNC_GATES:
         outcome = await gate(
             draft,
@@ -920,7 +1050,7 @@ async def evaluate(
         if not outcome.passed:
             return QualityReport(
                 passed=False, gate=outcome.gate, reason=outcome.reason,
-                scores=scores, review_provenance=review_provenance,
+                scores=scores, issues=issues, review_provenance=review_provenance,
             )
         scores.update(outcome.scores or {})
 

@@ -19,9 +19,12 @@ from dataclasses import replace
 from datetime import timedelta
 
 import pytest
-from sqlalchemy import delete, select
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import sessionmaker
 
 from tgfarm import pipeline
+from tgfarm.db import session as session_mod
+from tgfarm.db.models import Base
 from tgfarm.db.models import Channel as ChannelRow
 from tgfarm.db.models import CrosspostLog, PostStat, TelegraphMetricSnapshot
 from tgfarm.db.models import Post as PostRow
@@ -41,13 +44,6 @@ BASELINE_COLLECTOR_JOBS = {
     "startup-telegraph-metrics": None,
 }
 
-_ANALYTICS_TABLES = (
-    PostStat.__table__,
-    CrosspostLog.__table__,
-    PostRow.__table__,
-    ChannelRow.__table__,
-)
-
 
 @pytest.fixture()
 def scheduler():
@@ -60,23 +56,19 @@ def scheduler():
 
 
 @pytest.fixture(autouse=True)
-def _isolated_analytics_tables():
-    """Same snapshot/restore the coverage panel suite uses: leave the fleet as found."""
-    with session_scope() as session:
-        snapshot = {
-            table.name: [dict(row) for row in session.execute(select(table)).mappings().all()]
-            for table in _ANALYTICS_TABLES
-        }
-        for table in _ANALYTICS_TABLES:
-            session.execute(delete(table))
-    yield
-    with session_scope() as session:
-        for table in _ANALYTICS_TABLES:
-            session.execute(delete(table))
-        for table in reversed(_ANALYTICS_TABLES):
-            rows = snapshot.get(table.name) or []
-            if rows:
-                session.execute(table.insert(), rows)
+def _isolated_analytics_tables(tmp_path, monkeypatch):
+    """Use a complete temporary schema without deleting the shared test fleet."""
+    engine = create_engine(f"sqlite:///{(tmp_path / 'collector_registry.db').as_posix()}")
+    session_mod._configure_sqlite(engine)
+    Base.metadata.create_all(engine)
+    monkeypatch.setattr(session_mod, "_engine", engine)
+    monkeypatch.setattr(
+        session_mod, "_SessionFactory", sessionmaker(bind=engine, expire_on_commit=False)
+    )
+    try:
+        yield
+    finally:
+        engine.dispose()
 
 
 # ------------------------------------------------------- registry vs scheduler

@@ -27,6 +27,9 @@ from tgfarm.db.models import Channel as ChannelRow
 from tgfarm.db.models import ChannelStat, CrosspostLog, PostStat
 from tgfarm.db.models import Post as PostRow
 from tgfarm.db.session import session_scope
+from tgfarm.s8_analytics.measurement_provenance import (
+    PROVENANCE_VERSION, classify_snapshot, select_latest_snapshots,
+)
 
 log = get_logger(__name__)
 
@@ -53,6 +56,13 @@ class PostMetrics:
     #: facts, and the fields below used to divide by every published row, which
     #: averaged the first kind into the second.
     measured: bool = False
+    trusted: bool = False
+    provenance: str = "UNKNOWN"
+    platform: str | None = None
+    material_key: str | None = None
+    known_count: int = 0
+    legacy_count: int = 0
+    invalid_count: int = 0
 
     @property
     def engagement(self) -> int:
@@ -120,6 +130,10 @@ class ChannelReport:
     best_angle: str | None = None
     subs: int | None = None
     err: float | None = None
+    provenance: dict[str, Any] = field(default_factory=lambda: {
+        "version": PROVENANCE_VERSION, "status": "UNKNOWN", "trusted_posts": 0,
+        "legacy_posts": 0, "invalid_snapshots": 0,
+    })
 
 
 def _rate(total: float, size: int) -> float | None:
@@ -135,25 +149,158 @@ def _rate(total: float, size: int) -> float | None:
     return round(total / size, 4)
 
 
-def recent_metrics(days: int = 7) -> list[PostMetrics]:
+@dataclass
+class MetricCohort:
+    """Bound primary evidence and explicitly unknown compatibility history."""
+
+    trusted: PostStat | None = None
+    legacy: PostStat | None = None
+    # Raw classifier counts: known includes valid identities from foreign
+    # destinations or conflicting owners; only `trusted` is primary evidence.
+    known_count: int = 0
+    legacy_count: int = 0
+    invalid_count: int = 0
+    platform: str | None = None
+    material_key: str | None = None
+    conflict: bool = False
+
+    @property
+    def display(self) -> PostStat | None:
+        return self.trusted if self.trusted is not None else self.legacy
+
+
+def _telegram_material(post: Any) -> str | None:
+    chat, message = post.tg_chat_id, post.tg_message_id
+    if (
+        not isinstance(chat, int) or isinstance(chat, bool) or chat in (0, -1)
+        or not isinstance(message, int) or isinstance(message, bool) or message <= 0
+    ):
+        return None
+    return f"tg:{chat}:{message}"
+
+
+def _snapshot_order(row: PostStat) -> tuple[datetime, int]:
+    return ensure_utc(row.collected_at) or datetime.min.replace(tzinfo=UTC), int(row.id)
+
+
+def post_metric_cohorts(session: Any, posts: Any) -> dict[int, MetricCohort]:
+    """Select primary whole snapshots with global material ownership checks.
+
+    Destination settings filter a requested primary platform; they never assign
+    origin to historical rows. Known Telegram metrics bind to the *post's*
+    persisted receipt pair. Dzen/VK bind to one canonical posted journal material.
+    Competing receipts or known observations anywhere, including outside the
+    report window, veto trust. Legacy NULL identity stays separately UNKNOWN.
+    No database writes or per-counter maxima are performed here.
+    """
+    posts = list(posts)
+    if not posts:
+        return {}
+    channels = sorted({post.channel_id for post in posts})
+    platforms = {}
+    for start in range(0, len(channels), _IN_CHUNK):
+        platforms.update(session.execute(
+            select(ChannelRow.id, ChannelRow.platform).where(
+                ChannelRow.id.in_(channels[start:start + _IN_CHUNK])
+            )
+        ).all())
+    cohorts = {
+        int(post.id): MetricCohort(platform=str(platforms.get(post.channel_id) or "").lower())
+        for post in posts
+    }
+    by_public = {str(post.public_id): post for post in posts}
+    ids = list(cohorts)
+    for start in range(0, len(ids), _IN_CHUNK):
+        for row in session.scalars(select(PostStat).where(
+            PostStat.post_id.in_(ids[start:start + _IN_CHUNK])
+        )).all():
+            cohort = cohorts[int(row.post_id)]
+            kind = classify_snapshot(row).kind
+            if kind == "legacy":
+                cohort.legacy_count += 1
+                if cohort.legacy is None or _snapshot_order(row) > _snapshot_order(cohort.legacy):
+                    cohort.legacy = row
+            elif kind == "known":
+                cohort.known_count += 1
+            else:
+                cohort.invalid_count += 1
+
+    from tgfarm.s7_publish import _verified_material_url
+
+    # Read receipt claims globally: a time-windowed join could hide another
+    # owner and falsely turn a material into training evidence.
+    receipt_owners: dict[tuple[str, str], set[str]] = defaultdict(set)
+    primary_receipts: dict[tuple[str, str], set[str]] = defaultdict(set)
+    for public_id, platform, url in session.execute(select(
+        CrosspostLog.post_public_id, CrosspostLog.platform, CrosspostLog.url
+    ).where(CrosspostLog.status == "posted", CrosspostLog.platform.in_(("dzen", "vk")))):
+        material = _verified_material_url(platform, url)
+        if material is None:
+            continue
+        receipt_owners[(platform, material)].add(str(public_id))
+        if str(public_id) in by_public:
+            primary_receipts[(str(public_id), platform)].add(material)
+
+    wanted: set[tuple[str, str]] = set()
+    for post in posts:
+        cohort = cohorts[int(post.id)]
+        if cohort.platform == "telegram":
+            cohort.material_key = _telegram_material(post)
+        elif cohort.platform in {"dzen", "vk"}:
+            materials = primary_receipts.get((str(post.public_id), cohort.platform), set())
+            if len(materials) == 1:
+                cohort.material_key = next(iter(materials))
+            elif len(materials) > 1:
+                cohort.conflict = True
+        if cohort.material_key:
+            wanted.add((cohort.platform, cohort.material_key))
+
+    # Persisted Telegram receipt pairs are independent of mutable Channel chat
+    # settings; ownership across all Post rows also catches owners without stats.
+    if any(platform == "telegram" for platform, _ in wanted):
+        for post in session.scalars(select(PostRow).where(
+            PostRow.tg_chat_id.isnot(None), PostRow.tg_message_id.isnot(None)
+        )):
+            material = _telegram_material(post)
+            if ("telegram", material) in wanted:
+                receipt_owners[("telegram", material)].add(str(post.public_id))
+
+    global_stats: list[PostStat] = []
+    material_keys = sorted({material for _, material in wanted})
+    for start in range(0, len(material_keys), _IN_CHUNK):
+        global_stats.extend(session.scalars(select(PostStat).where(
+            PostStat.material_key.in_(material_keys[start:start + _IN_CHUNK])
+        )).all())
+    selected = {
+        (row.platform, row.material_key, int(row.post_id)): row
+        for row in select_latest_snapshots(global_stats)
+    }
+    stat_owners: dict[tuple[str, str], set[int]] = defaultdict(set)
+    for row in global_stats:
+        if classify_snapshot(row).kind == "known":
+            stat_owners[(row.platform, row.material_key)].add(int(row.post_id))
+    for post in posts:
+        cohort = cohorts[int(post.id)]
+        key = (cohort.platform, cohort.material_key)
+        owners = receipt_owners.get(key, set())
+        cohort.conflict = cohort.conflict or len(owners) > 1 or len(stat_owners.get(key, set())) > 1
+        if cohort.material_key and not cohort.conflict and owners == {str(post.public_id)}:
+            cohort.trusted = selected.get((*key, int(post.id)))
+    return cohorts
+
+
+def recent_metrics(days: int = 7, *, trusted_only: bool = False) -> list[PostMetrics]:
     cutoff = datetime.now(UTC) - timedelta(days=days)
     with session_scope() as session:
         rows = session.execute(
             select(PostRow).where(PostRow.status == "published", PostRow.published_at >= cutoff)
         ).scalars().all()
-        stats: dict[int, PostStat] = {}
-        post_ids = [row.id for row in rows]
-        for start in range(0, len(post_ids), _IN_CHUNK):
-            chunk = post_ids[start : start + _IN_CHUNK]
-            for stat in session.execute(
-                select(PostStat).where(PostStat.post_id.in_(chunk))
-            ).scalars().all():
-                if stat.post_id not in stats or stat.collected_at > stats[stat.post_id].collected_at:
-                    stats[stat.post_id] = stat
+        cohorts = post_metric_cohorts(session, rows)
 
         out: list[PostMetrics] = []
         for row in rows:
-            stat = stats.get(row.id)
+            cohort = cohorts[int(row.id)]
+            stat = cohort.trusted if trusted_only else cohort.display
             out.append(
                 PostMetrics(
                     post_public_id=row.public_id,
@@ -169,9 +316,48 @@ def recent_metrics(days: int = 7) -> list[PostMetrics]:
                     comments=stat.comments if stat else 0,
                     forwards=stat.forwards if stat else 0,
                     measured=stat is not None,
+                    trusted=cohort.trusted is not None,
+                    provenance=PROVENANCE_VERSION if cohort.trusted is not None else "UNKNOWN",
+                    platform=cohort.platform,
+                    material_key=cohort.material_key,
+                    known_count=cohort.known_count,
+                    legacy_count=cohort.legacy_count,
+                    invalid_count=cohort.invalid_count,
                 )
             )
     return out
+
+
+def metric_trust(metric: Any) -> bool:
+    """Validate the in-process marker emitted by the bound snapshot loader.
+
+    This is a consumer contract, not independent live observation. A bare
+    boolean or legacy constructor cannot manufacture a trusted metric cohort.
+    """
+    return (
+        getattr(metric, "trusted", False) is True
+        and getattr(metric, "measured", False) is True
+        and getattr(metric, "provenance", None) == PROVENANCE_VERSION
+        and getattr(metric, "platform", None) in {"telegram", "dzen", "vk"}
+        and isinstance(getattr(metric, "material_key", None), str)
+        and bool(metric.material_key)
+    )
+
+
+def _metric_summary(metrics: list[PostMetrics]) -> dict[str, Any]:
+    trusted = sum(metric_trust(metric) for metric in metrics)
+    return {
+        "version": PROVENANCE_VERSION,
+        "status": "known" if metrics and trusted == len(metrics) else "UNKNOWN",
+        "trusted_posts": trusted,
+        "legacy_posts": sum(metric.measured and not metric_trust(metric) for metric in metrics),
+        "invalid_snapshots": sum(metric.invalid_count for metric in metrics),
+    }
+
+
+def _aggregate_marker(metrics: list[PostMetrics]) -> dict[str, Any]:
+    return {"version": PROVENANCE_VERSION, "cohort": "trusted_primary",
+            "materials": len({(metric.platform, metric.material_key) for metric in metrics})}
 
 
 def channel_report(channel_id: str, days: int = 7) -> ChannelReport:
@@ -185,6 +371,7 @@ def channel_report(channel_id: str, days: int = 7) -> ChannelReport:
         return report
 
     report.posts_7d = len(metrics)
+    report.provenance = _metric_summary(metrics)
     # Counts and totals still cover every published post. Average views includes
     # measured zeroes, but each rate averages only its own defined values.
     measured = [m for m in metrics if m.measured]
@@ -201,6 +388,8 @@ def channel_report(channel_id: str, days: int = 7) -> ChannelReport:
     angles: dict[str, list[float]] = defaultdict(list)
     hours: dict[int, list[float]] = defaultdict(list)
     for m in metrics:
+        if not metric_trust(m):
+            continue
         quality = m.quality
         if quality is None:
             continue
@@ -243,6 +432,7 @@ def fleet_summary(days: int = 7) -> dict:
                 "views_total": sum(i.views for i in items),
                 "avg_views": _rate(sum(i.views for i in measured), len(measured)),
                 "avg_er": _rate(sum(ers), len(ers)),
+                "provenance": _metric_summary(items),
             }
         )
     channels.sort(key=lambda c: c["views_total"], reverse=True)
@@ -258,6 +448,7 @@ def fleet_summary(days: int = 7) -> dict:
         "engagement_total": sum(m.engagement for m in metrics),
         "avg_er": _rate(sum(ers_all), len(ers_all)),
         "channels": channels,
+        "provenance": _metric_summary(metrics),
     }
 
 
@@ -273,6 +464,8 @@ def angle_performance(
     """
     buckets: dict[str, list[PostMetrics]] = defaultdict(list)
     for m in recent_metrics(days):
+        if not metric_trust(m):
+            continue
         if channel_id and m.channel_id != channel_id:
             continue
         if m.impressions >= 100 or m.views >= 30:
@@ -289,6 +482,7 @@ def angle_performance(
             "er": _rate(sum(ers), len(ers)),
             "ctr": _rate(opens, impressions),
             "quality": _rate(sum(qualities), len(qualities)),
+            "provenance": _aggregate_marker(values),
         }
     return out
 
@@ -303,6 +497,8 @@ def hook_style_performance(
     """
     buckets: dict[str, list[PostMetrics]] = defaultdict(list)
     for m in recent_metrics(days):
+        if not metric_trust(m):
+            continue
         if channel_id and m.channel_id != channel_id:
             continue
         if not m.hook_style:
@@ -321,6 +517,7 @@ def hook_style_performance(
             "er": _rate(sum(ers), len(ers)),
             "ctr": _rate(opens, impressions),
             "quality": _rate(sum(qualities), len(qualities)),
+            "provenance": _aggregate_marker(values),
         }
     return out
 
@@ -338,10 +535,16 @@ def holdout_report(days: int = 30) -> dict[str, dict[str, float | int | None]]:
     out: dict[str, dict[str, float | int | None]] = {}
     for variant, values in buckets.items():
         qualities = [v.quality for v in values if v.quality is not None]
+        trusted = [v for v in values if metric_trust(v)]
+        trusted_qualities = [v.quality for v in trusted if v.quality is not None]
         out[variant] = {
             "n": len(values),
             "quality": _rate(sum(qualities), len(qualities)),
             "views": round(sum(v.views for v in values) / len(values), 1),
+            "trusted_measured": len(trusted),
+            "trusted_views": round(sum(v.views for v in trusted) / len(trusted), 1) if trusted else None,
+            "trusted_quality": _rate(sum(trusted_qualities), len(trusted_qualities)),
+            "provenance": _metric_summary(values),
         }
     return out
 
@@ -424,7 +627,7 @@ def slot_performance(days: int = 14) -> dict[int, float]:
         published = ensure_utc(m.published_at)
         quality = m.quality
         if (
-            m.measured
+            metric_trust(m)
             and published
             and quality is not None
             and (m.impressions >= 100 or m.views >= 30)
@@ -436,7 +639,7 @@ def slot_performance(days: int = 14) -> dict[int, float]:
 def write_daily_stats() -> int:
     """Materialise per-channel per-day aggregates for dashboards and alerting."""
     config = get_config()
-    metrics = recent_metrics(1)
+    metrics = recent_metrics(1, trusted_only=True)
     grouped: dict[tuple[str, str], list[PostMetrics]] = defaultdict(list)
     for m in metrics:
         if ensure_utc(m.published_at):
@@ -453,15 +656,18 @@ def write_daily_stats() -> int:
                 row = ChannelStat(channel_id=channel_id, day=day)
                 session.add(row)
             row.posts = len(items)
-            row.views_sum = sum(i.views for i in items)
-            row.reactions_sum = sum(i.reactions for i in items)
+            trusted = [item for item in items if metric_trust(item)]
+            row.views_sum = sum(i.views for i in trusted)
+            row.reactions_sum = sum(i.reactions for i in trusted)
             row.err = (
-                round(sum(i.engagement for i in items) / row.views_sum, 4)
+                round(sum(i.engagement for i in trusted) / row.views_sum, 4)
                 if row.views_sum else None
             )
             persona = config.persona(channel_id)
-            if persona:
-                row.er = round(row.views_sum / max(1, persona.posts_per_day), 1)
+            row.er = (
+                round(row.views_sum / max(1, persona.posts_per_day), 1)
+                if persona and trusted else None
+            )
             written += 1
     return written
 

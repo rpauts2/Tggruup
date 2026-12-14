@@ -14,7 +14,6 @@ from tgfarm.core.media import discover_from_feed, dominant_kind
 from tgfarm.core.ratelimit import RATE
 from tgfarm.core.schemas import RawItem
 from tgfarm.core.settings import get_settings
-from tgfarm.core.text import strip_html
 from tgfarm.s1_sources.base import (
     Collector,
     SourceCollectionResult,
@@ -82,14 +81,16 @@ def media_of(entry) -> tuple[list[str], str | None]:
 
 def _entry_text(entry) -> str:
     """Prefer real content; fall back to the summary. Many feeds put the whole
-    article in `content` and only a teaser in `summary`."""
+    article in `content` and only a teaser in `summary`. Preserve markup for
+    `to_raw` to distinguish article paragraphs from navigation and boilerplate.
+    """
     contents = entry.get("content") or []
     for block in contents:
         value = block.get("value")
         if value and len(value) > 120:
-            return strip_html(value)
+            return value
     summary = entry.get("summary") or entry.get("description") or ""
-    return strip_html(summary)
+    return summary
 
 
 class GoogleNewsCollector:

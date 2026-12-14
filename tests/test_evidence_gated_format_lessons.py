@@ -14,21 +14,21 @@ could be declared reliable on a sample that includes publications nothing can
 point at. Two standards for «may this steer work» existed at once. These tests pin
 the lesson path to the one that was already correct, rather than to a third.
 
-The policy, as chosen and as measured on the live base 2026-11-05 (vk 404
-published / 404 provable, dzen 57 / 35, telegram 15 / 0 with 7 of its 8 `news`
-posts measured):
+The policy is explicit about two views of the same rows: the raw display keeps
+publication and legacy snapshot counts, while trusted learning uses only the
+versioned primary cohort. A metric row without a complete identity remains
+UNKNOWN even when its counters are useful for display.
 
-* the reliability sample is the evidenced subset, so 50 phantom publications are
-  worth less than 3 provable ones — and on telegram not one lesson can become
-  reliable until the publisher journals something, which is the correct outcome,
-  not a regression to soften;
-* nothing is deleted or quietly re-measured: `measured`, `published`,
-  `sample_size` and `avg_engagement` keep counting what they always counted, and
-  «50 published, 0 provable» travels beside them in the row, in the note and in
-  the state (`not_measured` / `unevidenced` / `below_sample` / `reliable`);
+* inside the trusted primary metric cohort, publication evidence still gates the
+  reliability sample. Fifty legacy or phantom snapshots never become lesson
+  inputs; on Telegram, a known metric needs the persisted real chat/message pair,
+  while the existing publication rule proves the post with its message ID;
+* no raw activity is deleted: `published` and the display report retain every
+  publication and legacy snapshot, while S12's `sample_size` and averages name
+  only the trusted primary cohort (`not_measured` / `below_sample` / `reliable`);
 * the same veto binds the hand-off: what `durable_format_preference` gives the
-  planner is the provable count and the provable average, exactly the two numbers
-  `planner_history` would have given for the same rows;
+  planner is the live, trusted, publication-evidenced sample and average; raw
+  legacy display counters remain separately visible in the S8 report;
 * a lesson written before this marker existed declares nothing and keeps its old
   rights, because the next learning cycle rewrites it (the same courtesy P70
   shipped for the freshness marker).
@@ -41,11 +41,13 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import delete, select
+from sqlalchemy import create_engine, delete, select
+from sqlalchemy.orm import sessionmaker
 
 from tgfarm.config import Persona
 from tgfarm.core.schemas import Cluster, ItemScored
-from tgfarm.db.models import Channel, CrosspostLog, LearningMemory, Post, PostStat
+from tgfarm.db import session as session_mod
+from tgfarm.db.models import Base, Channel, CrosspostLog, LearningMemory, Post, PostStat
 from tgfarm.db.session import session_scope
 from tgfarm.s4_generation import durable_format_preference, format_plan_for
 from tgfarm.s8_analytics import formats as formats_module
@@ -62,6 +64,7 @@ from tgfarm.s8_analytics.formats import (
     planner_history,
 )
 from tgfarm.s10_format import plan_for_cluster
+from tgfarm.s8_analytics.measurement_provenance import PROVENANCE_VERSION
 from tgfarm.s12_learning import (
     best_format_lesson,
     format_lessons,
@@ -77,6 +80,7 @@ FRESH = 0.5
 
 #: The report row the panel and `/api/metrics/formats` have always published.
 LEGACY_ROW_KEYS = {"format", "published", "measured", "avg_engagement", "reliable", "n"}
+PROVENANCE_ROW_KEYS = {"trusted_measured", "legacy_measured", "invalid_snapshots", "provenance"}
 #: The lesson fields existing readers name. `reliable` and `state` are here — what
 #: changed is *how they are computed*, not what they are called.
 LEGACY_LESSON_KEYS = {
@@ -90,13 +94,27 @@ _seeded_channels: list[str] = []
 _seeded_keys: list[str] = []
 
 
+@pytest.fixture(autouse=True)
+def _isolated_learning_tables(tmp_path, monkeypatch):
+    """Real stat/flash format names cannot inherit another test's platform sample."""
+    engine = create_engine(f"sqlite:///{(tmp_path / 'evidence_lessons.db').as_posix()}")
+    session_mod._configure_sqlite(engine)
+    Base.metadata.create_all(engine)
+    monkeypatch.setattr(session_mod, "_engine", engine)
+    monkeypatch.setattr(session_mod, "_SessionFactory", sessionmaker(bind=engine, expire_on_commit=False))
+    try:
+        yield
+    finally:
+        engine.dispose()
+
+
 def _unique(key: str) -> str:
     """A platform/format name nobody else's fixture writes to (one shared DB)."""
     return f"{key}_{uuid4().hex[:8]}".lower()[:32]
 
 
 @pytest.fixture(autouse=True)
-def _clean_seeded_rows(monkeypatch):
+def _clean_seeded_rows(monkeypatch, _isolated_learning_tables):
     monkeypatch.setattr(formats_module, "_configured_stale_after_days", lambda: STALE_AFTER_DAYS)
     yield
     with session_scope() as session:
@@ -126,7 +144,9 @@ def _channel(platform: str) -> str:
     channel_id = f"egl_{uuid4().hex[:8]}"
     _seeded_channels.append(channel_id)
     with session_scope() as session:
-        session.add(Channel(id=channel_id, title="Доказанные уроки", niche="business", platform=platform))
+        session.add(Channel(id=channel_id, title="Доказанные уроки", niche="business", platform=platform,
+                            tg_chat_id=(-100000000000 - uuid4().int % 1000000000)
+                            if platform == "telegram" else None))
     return channel_id
 
 
@@ -148,6 +168,7 @@ def _publish(
     public_id = f"egl_{uuid4().hex[:10]}"
     platform = _platform_of(channel_id)
     with session_scope() as session:
+        chat_id = session.get(Channel, channel_id).tg_chat_id
         post = Post(
             public_id=public_id,
             channel_id=channel_id,
@@ -155,21 +176,14 @@ def _publish(
             post_format=fmt,
             published_at=NOW - timedelta(days=1),
             tg_message_id=tg_message_id,
+            tg_chat_id=chat_id if tg_message_id is not None else None,
             hook="Заголовок",
             body="Текст",
         )
         session.add(post)
         session.flush()
-        if engagement is not None:
-            session.add(
-                PostStat(
-                    post_id=post.id,
-                    reactions=engagement,
-                    comments=0,
-                    forwards=0,
-                    collected_at=NOW - timedelta(days=collected_days_ago),
-                )
-            )
+        material_url = None
+        status = None
         if journal or (platform == "telegram" and tg_message_id is not None):
             status, has_ref, has_url = {
                 "posted": ("posted", True, True),
@@ -196,6 +210,20 @@ def _publish(
                     created_at=NOW,
                 )
             )
+        if engagement is not None:
+            observed = NOW - timedelta(days=collected_days_ago)
+            identity = {}
+            if (platform == "telegram" and status == "posted" and material_url
+                    and tg_message_id is not None):
+                identity = {"platform": platform, "collector": "tg_mtproto_v1",
+                            "material_key": f"tg:{chat_id}:{tg_message_id}",
+                            "observed_day": observed.date().isoformat()}
+            elif platform in {"dzen", "vk"} and status == "posted" and material_url:
+                identity = {"platform": platform,
+                            "collector": "dzen_studio_v1" if platform == "dzen" else "vk_wall_v1",
+                            "material_key": material_url, "observed_day": observed.date().isoformat()}
+            session.add(PostStat(post_id=post.id, reactions=engagement, comments=0,
+                                 forwards=0, collected_at=observed, **identity))
 
 
 def _platform_of(channel_id: str) -> str:
@@ -221,10 +249,10 @@ def _lesson_row(channel_id: str, platform: str, fmt: str) -> dict:
 def _seed(platform: str, fmt: str, *, evidenced: int, unevidenced: int, engagement: int) -> str:
     """`evidenced` provable and `unevidenced` phantom measured publications, one format."""
     channel = _channel(platform)
-    for _ in range(evidenced):
+    for index in range(evidenced):
         _publish(
             channel, fmt, engagement=engagement,
-            tg_message_id=1000 + engagement if platform == "telegram" else None,
+            tg_message_id=1000 + index if platform == "telegram" else None,
             journal="posted" if platform in ("dzen", "vk") else None,
         )
     for _ in range(unevidenced):
@@ -234,6 +262,18 @@ def _seed(platform: str, fmt: str, *, evidenced: int, unevidenced: int, engageme
             journal="dry_run" if platform in ("dzen", "vk") else None,
         )
     return channel
+
+
+def _display_counts(platform: str, fmt: str, *, known: int, unknown: int) -> dict:
+    """Raw display retains UNKNOWN measurements; decisions use only the known subset."""
+    report = format_performance(WINDOW_DAYS, platform=platform, now=NOW)
+    row = report["formats"][fmt]
+    assert row["published"] == row["measured"] == known + unknown
+    assert row["trusted_measured"] == known
+    assert row["legacy_measured"] == unknown
+    assert row["invalid_snapshots"] == 0
+    assert row["provenance"] == (PROVENANCE_VERSION if known and not unknown else "UNKNOWN")
+    return report["measurement"][fmt]["publication"]
 
 
 # ------------------------------------------------------------------ the write gate
@@ -253,17 +293,21 @@ def test_phantoms_cannot_top_up_the_sample_that_makes_a_lesson_reliable():
     assert report["formats"][fmt]["state"] == "reliable"
     assert report["formats"][fmt]["reliable"] is True
     assert report["unevidenced"] == []
-    # the legacy counts are what they always were: seven measured of seven published
-    assert value["measured"] == 7 and value["published"] == 7
-    assert _lesson_row(channel, "telegram", fmt)["sample_size"] == 7
-    # and the provable subset travels beside them, never instead of them
+    raw = _display_counts("telegram", fmt, known=3, unknown=4)
+    assert raw["measured_evidenced"] == 3 and raw["measured_unevidenced"] == 4
+    # The durable sample contains only known primary metrics; activity remains seven.
+    assert value["measured"] == 3 and value["published"] == 7
+    assert _lesson_row(channel, "telegram", fmt)["sample_size"] == 3
     assert value["measured_evidenced"] == 3
-    assert value["measured_unevidenced"] == 4
+    assert value["measured_unevidenced"] == 0
     assert value["published_evidenced"] == 3 and value["published_unevidenced"] == 4
     assert value["publication_evidence"] == EVIDENCE_MIXED
     assert value["publication_rule"] == RULE_MESSAGE_ID
     assert value["evidenced_sample_size"] == 3
     assert value["reliable"] is True and value["state"] == "reliable"
+    assert value["_metric_provenance"] == {
+        "version": PROVENANCE_VERSION, "cohort": "trusted_primary", "materials": 3,
+    }
 
 
 def test_an_evidenced_sample_below_the_threshold_is_an_observation_not_a_conclusion():
@@ -274,13 +318,15 @@ def test_an_evidenced_sample_below_the_threshold_is_an_observation_not_a_conclus
     learn_format_lessons(channel, days=WINDOW_DAYS, now=NOW)
     value = dict(_lesson_row(channel, "telegram", fmt)["value"] or {})
 
-    assert value["measured"] == 7 and value["published"] == 7
+    raw = _display_counts("telegram", fmt, known=2, unknown=5)
+    assert raw["measured_evidenced"] == 2 and raw["measured_unevidenced"] == 5
+    assert value["measured"] == 2 and value["published"] == 7
     assert value["measured_evidenced"] == 2
     assert value["state"] == "below_sample" and value["reliable"] is False
     assert value["min_sample"] == MIN_SAMPLE
-    # the note names the threshold *and* the phantoms, so the row reads honestly
+    # The note names the actual known sample and its threshold.
     note = _lesson_row(channel, "telegram", fmt)["note"] or ""
-    assert "порог" in note and "без доказательства" in note
+    assert "измерено 2 из 7" in note and "порог" in note
     # and nothing downstream may promote it
     assert format_state(channel, fmt, platform="telegram")["reliable"] is False
     assert best_format_lesson(channel, platform="telegram") is None
@@ -303,22 +349,15 @@ def test_fifty_publications_with_no_evidence_are_still_reported_as_fifty():
     channel = _seed("telegram", fmt, evidenced=0, unevidenced=50, engagement=900)
 
     report = learn_format_lessons(channel, days=WINDOW_DAYS, now=NOW)
-    row = _lesson_row(channel, "telegram", fmt)
-    value = dict(row["value"] or {})
 
     # the old denominator really was over the whole 50, and it really did say reliable
     legacy = format_performance(WINDOW_DAYS, platform="telegram", now=NOW)["formats"][fmt]
     assert legacy["measured"] == 50 and legacy["reliable"] is True
-
-    assert value["measured"] == 50 and value["published"] == 50
-    assert row["sample_size"] == 50
-    assert value["measured_evidenced"] == 0
-    assert value["measured_unevidenced"] == 50
-    assert value["published_unevidenced"] == 50
-    assert value["publication_evidence"] == EVIDENCE_NEVER
-    assert value["evidenced_sample_size"] == 0
-    assert value["state"] == "unevidenced" and value["reliable"] is False
-    assert "доказательством отправки" in (row["note"] or "")
+    raw = _display_counts("telegram", fmt, known=0, unknown=50)
+    assert raw["measured_evidenced"] == 0 and raw["measured_unevidenced"] == 50
+    assert raw["published_unevidenced"] == 50
+    assert raw["evidence_status"] == EVIDENCE_NEVER
+    assert lessons(channel, kind="format") == []
     # named as a refusal of its own, not folded into «never measured». The report
     # lists are about `fmt`, because the lists themselves are platform-wide and the
     # session database is shared: what this fixture proved is that ITS format is
@@ -326,9 +365,11 @@ def test_fifty_publications_with_no_evidence_are_still_reported_as_fifty():
     # the read taken before seeding, so nothing another file left behind can be
     # mistaken for a number this test produced — and nothing of this test's 50
     # phantoms can go uncounted.
-    assert fmt in report["unevidenced"]
-    assert fmt not in report["not_measured"]
-    assert report["formats"][fmt]["state"] == "unevidenced"
+    assert fmt not in report["unevidenced"]
+    assert fmt in report["not_measured"]
+    assert report["formats"][fmt]["state"] == "not_measured"
+    assert report["formats"][fmt]["measured"] == report["formats"][fmt]["sample_size"] == 0
+    assert report["formats"][fmt]["published"] == 50
     assert report["published_evidenced_total"] == int(baseline.get("published_evidenced") or 0)
     assert report["published_unevidenced_total"] == int(
         baseline.get("published_unevidenced") or 0
@@ -377,12 +418,14 @@ def test_generation_stops_steering_on_formats_where_nothing_is_provable():
         has_video=False, history={}, use_performance=True,
     )
 
-    assert preference["state"] == "unevidenced"
+    raw = _display_counts("telegram", fmt, known=0, unknown=12)
+    assert raw["measured_unevidenced"] == raw["published_unevidenced"] == 12
+    assert preference["state"] == "not_measured"
     assert preference["history"] == {}
     assert preference["format"] == ""
-    assert preference["sample_size"] == 12
-    assert preference["unevidenced_measured"] == 12
-    assert "без доказательства отправки" in preference["detail"]
+    assert preference["sample_size"] == 0
+    assert lessons(channel, kind="format") == []
+    assert "уроков S12" in preference["detail"]
     assert "только правила" in chosen.reason
     assert "история" not in chosen.reason
     assert chosen.fmt == plan_for_cluster(cluster, persona, has_video=False).fmt
@@ -412,9 +455,15 @@ def test_the_durable_lesson_hands_the_planner_only_its_provable_half():
     assert row["measured"] == 3
     assert row["avg_engagement"] == pytest.approx(10.0)
     assert row["publication_evidence"] == EVIDENCE_MIXED
-    assert row["unevidenced_measured"] == 4
+    assert row["unevidenced_measured"] == 0
     assert row["unevidenced_published"] == 4
     assert row["sample_size"] == 3
+    raw = _display_counts("telegram", fmt, known=3, unknown=4)
+    assert raw["measured_unevidenced"] == 4
+    assert raw["avg_engagement"] == pytest.approx(10.0)
+    assert format_performance(WINDOW_DAYS, platform="telegram", now=NOW)["formats"][fmt][
+        "avg_engagement"
+    ] == pytest.approx(518.5714)
     # the blended average the phantoms drag up is nowhere in the reason
     chosen = format_plan_for(
         SimpleNamespace(
@@ -452,15 +501,19 @@ def test_a_partly_provable_lesson_is_refused_when_the_provable_part_is_empty():
 
     preference = durable_format_preference(channel, "telegram")
 
-    assert preference["state"] == "unevidenced"
+    raw = _display_counts("telegram", fmt, known=3, unknown=3)
+    assert raw["measured_unevidenced"] == 3
+    assert preference["state"] == "stale_evidence"
     assert preference["live_sample_size"] == 0
-    assert preference["sample_size"] == 6
-    assert preference["unevidenced_measured"] == 3
-    assert preference["publication_evidence"] == EVIDENCE_MIXED
+    assert preference["sample_size"] == 3
+    assert preference["unevidenced_measured"] == 0
+    assert raw["evidence_status"] == EVIDENCE_MIXED
+    assert format_state(channel, fmt, platform="telegram")["publication_evidence"] == EVIDENCE_MIXED
+    # Freshness rejects first, so this refusal does not declare publication evidence.
+    assert preference["publication_evidence"] == ""
     assert preference["history"] == {}
-    # the refusal names the missing proof, not a stale collector
-    assert "доказательством отправки" in preference["detail"]
-    assert "старше порога" not in preference["detail"]
+    # The fresh phantoms never enter the known cohort; the remaining evidence is stale.
+    assert "старше порога" in preference["detail"]
 
 
 # ------------------------------------------------------------- one standard, checked
@@ -478,8 +531,8 @@ def test_a_partly_provable_lesson_is_refused_when_the_provable_part_is_empty():
         ("dzen", 3, 2, True),
         # a valid material URL proves the post even without a remote identifier
         ("dzen", 3, 0, True),
-        # no rule for this platform: nothing is disproved, so nothing is vetoed
-        ("max", 3, 0, True),
+        # No supported metric collector: raw activity stays UNKNOWN for steering.
+        ("max", 3, 0, False),
         ("max", 2, 0, False),
     ],
     ids=[
@@ -508,7 +561,9 @@ def test_planner_history_and_the_lesson_path_answer_the_same_yes_or_no(
                         engagement=15)
 
     history = planner_history(platform, days=WINDOW_DAYS, now=NOW)["stat"]
-    learn_format_lessons(channel, days=WINDOW_DAYS, now=NOW)
+    raw = _display_counts(platform, "stat", known=evidenced if platform != "max" else 0,
+                          unknown=unevidenced if platform != "max" else evidenced)
+    learned = learn_format_lessons(channel, days=WINDOW_DAYS, now=NOW)
     lesson = format_state(channel, "stat", platform=platform)
     preference = durable_format_preference(channel, platform)
 
@@ -518,20 +573,29 @@ def test_planner_history_and_the_lesson_path_answer_the_same_yes_or_no(
     assert (preference["state"] == "trusted") is expected
     # 2. the same sample underneath it: the planner's count is the provable one,
     #    and the durable row carries the very same number under its own name
-    assert history["measured"] == history["sample_size"] == evidenced
-    assert lesson["measured_evidenced"] == evidenced
-    assert lesson["measured"] == evidenced + unevidenced
+    known = evidenced if platform != "max" else 0
+    assert history["measured"] == history["sample_size"] == known
+    assert learned["formats"]["stat"]["measured"] == known
+    assert lesson["measured_evidenced"] == known
+    assert lesson["measured"] == known
+    if platform in EVIDENCE_RULES:
+        assert raw["measured_unevidenced"] == unevidenced
+    else:
+        assert raw["measured_unrulled"] == evidenced + unevidenced
+        assert raw["published_unrulled"] == evidenced + unevidenced
     if expected:
         # a trusted preference hands on exactly that gated sample
         assert preference["sample_size"] == evidenced == history["measured"]
     else:
         # a refusal keeps reporting the raw count it refused, in its own state:
         # «measured 8, proved 2» is the fact, «0» would be a second fabrication
-        assert preference["state"] in {"unevidenced", "below_sample"}
-        assert preference["sample_size"] == evidenced + unevidenced == lesson["measured"]
+        assert preference["state"] == ("below_sample" if known else "not_measured")
+        assert preference["sample_size"] == known == lesson["measured"]
+        if not known:
+            assert lessons(channel, kind="format") == []
     # 3. the evidence word is the same word in both feeds
-    assert lesson["publication_evidence"] == history["publication_evidence"]
-    assert platform in EVIDENCE_RULES or lesson["publication_evidence"] == EVIDENCE_UNRULLED
+    assert learned["formats"]["stat"]["publication_evidence"] == history["publication_evidence"]
+    assert platform in EVIDENCE_RULES or raw["evidence_status"] == EVIDENCE_UNRULLED
 
 
 # ------------------------------------------------------------------- nothing redefined
@@ -547,11 +611,15 @@ def test_legacy_keys_keep_their_meaning_and_the_new_ones_are_added():
     channel = _seed("telegram", fmt, evidenced=4, unevidenced=2, engagement=30)
 
     report = format_performance(WINDOW_DAYS, platform="telegram", now=NOW)
-    assert set(report["formats"][fmt]) == LEGACY_ROW_KEYS
+    assert set(report["formats"][fmt]) == LEGACY_ROW_KEYS | PROVENANCE_ROW_KEYS
     assert report["formats"][fmt]["measured"] == 6
     assert report["formats"][fmt]["published"] == 6
     assert report["formats"][fmt]["avg_engagement"] == pytest.approx(30.0)
     assert report["formats"][fmt]["reliable"] is True
+    assert (report["formats"][fmt]["trusted_measured"],
+            report["formats"][fmt]["legacy_measured"],
+            report["formats"][fmt]["invalid_snapshots"],
+            report["formats"][fmt]["provenance"]) == (4, 2, 0, "UNKNOWN")
 
     learn_format_lessons(channel, days=WINDOW_DAYS, now=NOW)
     value = dict(_lesson_row(channel, "telegram", fmt)["value"] or {})
@@ -561,8 +629,12 @@ def test_legacy_keys_keep_their_meaning_and_the_new_ones_are_added():
     # the new averages are the evidenced subset, spelled `None` when it is empty
     assert value["evidenced_avg_engagement"] == pytest.approx(30.0)
     assert value["fresh_evidenced_avg_engagement"] == pytest.approx(30.0)
-    assert value["measured_evidenced"] == 4 and value["measured_unevidenced"] == 2
-    assert value["unevidenced_fresh"] == 2
+    assert value["measured"] == value["measured_evidenced"] == 4
+    assert value["measured_unevidenced"] == value["unevidenced_fresh"] == 0
+    assert value["published"] == 6
+    assert value["_metric_provenance"] == {
+        "version": PROVENANCE_VERSION, "cohort": "trusted_primary", "materials": 4,
+    }
     # and the evidenced subset of the report is what those numbers came from
     publication = report["measurement"][fmt]["publication"]
     assert publication["sample_size"] == value["measured_evidenced"]
@@ -571,17 +643,17 @@ def test_legacy_keys_keep_their_meaning_and_the_new_ones_are_added():
 
 
 def test_a_lesson_that_declares_nothing_keeps_its_old_rights():
-    """Rows written before this gate are not re-judged behind the operator's back.
+    """An absent publication-evidence marker keeps its legacy behavior on trusted metrics.
 
-    The next learning cycle rewrites them with the marker, so the veto closes on
-    its own; inventing one now would silently change stored memory the farm never
-    measured this way, which is the same call P70 made for `evidence_status`.
+    The fixture keeps the P53 metric envelope and removes only publication-evidence
+    fields, simulating a lesson from before that dimension. Legacy metric rows
+    without the P53 envelope are rejected in test_metric_lesson_provenance.
     """
-    platform = _unique("tamworth")  # no rule for this platform at all
+    platform = "telegram"
     fmt = "news"  # a real format name, so a trusted lesson really can steer
     channel = _channel(platform)
-    for _ in range(3):
-        _publish(channel, fmt, engagement=50, journal=None)
+    for index in range(3):
+        _publish(channel, fmt, engagement=50, tg_message_id=5000 + index)
     learn_format_lessons(channel, days=WINDOW_DAYS, now=NOW)
     key = _track_key(platform, fmt)
     with session_scope() as session:
@@ -601,6 +673,7 @@ def test_a_lesson_that_declares_nothing_keeps_its_old_rights():
         row.value = value
 
     assert lessons(channel, kind="format")
+    assert lessons(channel, kind="format")[0]["provenance"] == PROVENANCE_VERSION
     assert format_state(channel, fmt, platform=platform)["reliable"] is True
     preference = durable_format_preference(channel, platform)
     assert preference["state"] == "trusted"
@@ -619,13 +692,19 @@ def test_the_rule_used_is_the_platform_rule_and_not_an_invented_one():
 
     fmt = _unique("news")
     channel = _seed("pikabu", fmt, evidenced=3, unevidenced=0, engagement=12)
-    learn_format_lessons(channel, days=WINDOW_DAYS, now=NOW)
-    value = dict(_lesson_row(channel, "pikabu", fmt)["value"] or {})
-    assert value["publication_rule"] is None
-    assert value["publication_evidence"] == EVIDENCE_UNRULLED
-    assert value["published_unrulled"] == 3
-    assert value["measured_evidenced"] == 3
-    assert value["state"] == "reliable"
+    raw_report = format_performance(WINDOW_DAYS, platform="pikabu", now=NOW)
+    raw = raw_report["measurement"][fmt]["publication"]
+    display = raw_report["formats"][fmt]
+    assert "pikabu" not in raw_report["publication"]["rules"]
+    assert (display["trusted_measured"], display["legacy_measured"],
+            display["provenance"]) == (0, 3, "UNKNOWN")
+    assert raw["evidence_status"] == EVIDENCE_UNRULLED
+    assert raw["published_unrulled"] == raw["measured_unrulled"] == 3
+    report = learn_format_lessons(channel, days=WINDOW_DAYS, now=NOW)
+    assert report["formats"][fmt]["state"] == "not_measured"
+    assert report["formats"][fmt]["published"] == 3
+    assert lessons(channel, kind="format") == []
+    assert durable_format_preference(channel, "pikabu")["state"] == "not_measured"
 
     telegram_channel = _seed("telegram", fmt, evidenced=3, unevidenced=0, engagement=12)
     learn_format_lessons(telegram_channel, days=WINDOW_DAYS, now=NOW)

@@ -34,9 +34,15 @@ kept ``telegraph: None`` while ``telegraph-metrics`` was registered.
 Three numbers per platform must never be conflated:
 
 * ``published`` - posts the farm considers live;
-* ``measured_posts`` - distinct posts with at least one snapshot;
+* ``measured_posts`` - distinct posts with a known or legacy display snapshot
+  for that destination;
 * ``measured_with_signal`` - of those, posts whose newest snapshot has a counter
-  above zero, because an all-zero snapshot is a failed read, not a measurement.
+  above zero. A trusted successful zero observation is measured without signal;
+  zero-only legacy reads retain their historical diagnostic caution.
+
+Overall ``coverage`` uses ``measured_published / published`` for primary posts.
+Destination material coverage is separate in ``trusted_coverage``; multiple
+crossposts cannot multiply the primary-post numerator.
 
 A fourth must not be conflated with the first either: ``published`` is the farm's
 own claim, and the publisher used to stamp it on sends that never happened, so
@@ -76,6 +82,8 @@ from tgfarm.db.session import session_scope
 # audit and an analytics report that disagree about what a phantom publication is
 # would be the second copy of that rule, which is how this repo drifted before.
 from tgfarm.s8_analytics.formats import EVIDENCE_RULES, RULE_MESSAGE_ID, _verified_material_url
+from tgfarm.s8_analytics.attribution import _bound_metric_rows, load_metric_provenance
+from tgfarm.s8_analytics.measurement_provenance import classify_snapshot
 
 log = get_logger(__name__)
 
@@ -351,7 +359,28 @@ def _platform_keys() -> set[str]:
     return keys
 
 
-def _platform_facts(platform: str) -> dict[str, Any]:
+def _primary_measurement_ids(session) -> dict[str, set[int]]:
+    """Primary-post measurements, separate from destination material counts."""
+    bound, _owners, _published, posts = _bound_metric_rows(session)
+    channels = dict(session.execute(select(ChannelRow.id, ChannelRow.platform)).all())
+    measured: dict[str, set[int]] = {}
+    for row in bound:
+        post = posts[int(row.post_id)]
+        platform = str(channels.get(post.channel_id) or "").strip().lower()
+        if platform == row.platform:
+            measured.setdefault(platform, set()).add(int(post.id))
+    for row in session.scalars(select(PostStat)):
+        if classify_snapshot(row).kind != "legacy":
+            continue
+        post = posts.get(int(row.post_id))
+        if post is not None:
+            platform = str(channels.get(post.channel_id) or "").strip().lower()
+            if platform:
+                measured.setdefault(platform, set()).add(int(post.id))
+    return measured
+
+
+def _platform_facts(platform: str, measured_ids: set[int]) -> dict[str, Any]:
     askable_posts: int | None = None
     published_filters = (PostRow.status == "published", func.lower(ChannelRow.platform) == platform)
     with session_scope() as session:
@@ -364,39 +393,6 @@ def _platform_facts(platform: str) -> dict[str, Any]:
             ).scalar_one()
             or 0
         )
-        measured_posts = int(
-            session.execute(
-                select(func.count(func.distinct(PostStat.post_id)))
-                .join(PostRow, PostRow.id == PostStat.post_id)
-                .join(ChannelRow, ChannelRow.id == PostRow.channel_id)
-                .where(func.lower(ChannelRow.platform) == platform)
-            ).scalar_one()
-            or 0
-        )
-        stat_rows = int(
-            session.execute(
-                select(func.count(PostStat.id))
-                .join(PostRow, PostRow.id == PostStat.post_id)
-                .join(ChannelRow, ChannelRow.id == PostRow.channel_id)
-                .where(func.lower(ChannelRow.platform) == platform)
-            ).scalar_one()
-            or 0
-        )
-        measured_with_signal = int(
-            session.execute(
-                select(func.count(func.distinct(PostStat.post_id)))
-                .join(PostRow, PostRow.id == PostStat.post_id)
-                .join(ChannelRow, ChannelRow.id == PostRow.channel_id)
-                .where(func.lower(ChannelRow.platform) == platform, or_(*_NON_ZERO))
-            ).scalar_one()
-            or 0
-        )
-        latest = session.execute(
-            select(func.max(PostStat.collected_at))
-            .join(PostRow, PostRow.id == PostStat.post_id)
-            .join(ChannelRow, ChannelRow.id == PostRow.channel_id)
-            .where(func.lower(ChannelRow.platform) == platform)
-        ).scalar_one_or_none()
         # What the platform itself can point at, kept apart from the count of rows
         # that merely claim it. Material URL validation happens in Python, then
         # measured counts are accumulated in small SQL chunks to stay below
@@ -416,33 +412,19 @@ def _platform_facts(platform: str) -> dict[str, Any]:
             published_evidenced = published
         # Snapshots only cover the output when they hang off a publication: a
         # snapshot of a draft is a measurement of something nobody published.
-        measured_published = int(
-            session.execute(
-                select(func.count(func.distinct(PostStat.post_id)))
-                .join(PostRow, PostRow.id == PostStat.post_id)
-                .join(ChannelRow, ChannelRow.id == PostRow.channel_id)
-                .where(
-                    func.lower(ChannelRow.platform) == platform,
-                    PostRow.status == "published",
-                )
-            ).scalar_one()
-            or 0
+        measured_public_ids: set[str] = set()
+        ordered_measured_ids = sorted(measured_ids)
+        for start in range(0, len(ordered_measured_ids), 500):
+            chunk = ordered_measured_ids[start:start + 500]
+            measured_public_ids.update(session.scalars(
+                select(PostRow.public_id).join(ChannelRow, ChannelRow.id == PostRow.channel_id)
+                .where(*published_filters, PostRow.id.in_(chunk))
+            ))
+        measured_published = len(measured_public_ids)
+        measured_evidenced = (
+            measured_published if proof is None
+            else len(measured_public_ids & evidence_public_ids)
         )
-        if proof is None:
-            measured_evidenced = measured_published
-        else:
-            measured_evidenced = 0
-            evidence_ids = sorted(evidence_public_ids)
-            for start in range(0, len(evidence_ids), 500):
-                chunk = evidence_ids[start : start + 500]
-                measured_evidenced += int(
-                    session.execute(
-                        select(func.count(func.distinct(PostStat.post_id)))
-                        .join(PostRow, PostRow.id == PostStat.post_id)
-                        .where(PostRow.public_id.in_(chunk))
-                    ).scalar_one()
-                    or 0
-                )
         # Attribution as posts rather than as journal rows, so a platform whose
         # 399 publications were never measured once cannot read as 399 attributed.
         attributed_posts = int(
@@ -497,9 +479,6 @@ def _platform_facts(platform: str) -> dict[str, Any]:
         ).one()
     return {
         "published": published,
-        "measured_posts": measured_posts,
-        "stat_rows": stat_rows,
-        "measured_with_signal": measured_with_signal,
         # The publication-evidence split of `published`: `+ unevidenced + unrulled`
         # is exactly `published`, and `unrulled` is the share nobody can disprove
         # rather than a share somebody proved.
@@ -509,7 +488,6 @@ def _platform_facts(platform: str) -> dict[str, Any]:
         "measured_published": measured_published,
         "measured_evidenced": measured_evidenced,
         "attributed_posts": attributed_posts,
-        "latest_snapshot_at": latest,
         "crosspost_posted": int(posted_rows[0] or 0),
         "crosspost_with_remote": int(posted_rows[1] or 0),
         # None, not 0, for platforms whose identity this column does not describe.
@@ -548,7 +526,7 @@ def _classify(row: dict[str, Any], platform: str) -> tuple[str, str | None]:
     has_anything = row["published"] > 0 or row["crosspost_posted"] > 0
     if not has_anything:
         return STATUS_UNMEASURED, "публикаций этого платформа нет"
-    if row["measured_with_signal"] > 0:
+    if row["measured_with_signal"] > 0 or row.get("trusted_measured", 0) > 0:
         # A row that declares no `measured_published` is vouched for by its caller,
         # exactly as `s10_format._row_evidence_status` reads a row that declares no
         # state: hand-built rows keep the behaviour they always had, and only rows
@@ -560,16 +538,14 @@ def _classify(row: dict[str, Any], platform: str) -> tuple[str, str | None]:
             and measured_published < row["published"]
             and row["measured_posts"] > measured_published
         ):
-            # Two populations, one ratio. A snapshot can hang off a post that was
-            # never published, and counting those as coverage would let a platform
-            # be called fully measured on the strength of drafts: the numerator and
-            # the denominator have to be about the same posts before either number
-            # means anything.
+            # Display snapshots may describe crossposts, drafts, or identities
+            # that do not bind to a primary published post. Their presence does
+            # not establish why they fall outside the primary population.
             return (
                 STATUS_PARTIAL,
-                f"измерено {measured_published} из {row['published']} публикаций: "
-                f"{row['measured_posts'] - measured_published} снимков относятся не к "
-                "опубликованным постам, а к черновикам или отклонённым",
+                f"измерено {measured_published} из {row['published']} основных публикаций; "
+                "постов со снимками вне выборки основных опубликованных постов: "
+                f"{row['measured_posts'] - measured_published}",
             )
         if row["measured_posts"] < (row["published"] or row["measured_posts"]):
             gap = row["published"] - row["measured_posts"]
@@ -666,10 +642,33 @@ def measurement_coverage(*, now: datetime | None = None) -> dict[str, Any]:
     current = now or datetime.now(UTC)
     platforms: dict[str, dict[str, Any]] = {}
     error: str | None = None
+    provenance: dict[str, Any] = {"evidence": "UNKNOWN", "platforms": {}}
     try:
-        keys = sorted(_platform_keys())
+        with session_scope() as session:
+            provenance = load_metric_provenance(session)
+            primary_measurements = _primary_measurement_ids(session)
+        keys = sorted(_platform_keys() | set(provenance["platforms"]))
         for platform in keys:
-            facts = _platform_facts(platform)
+            facts = _platform_facts(platform, primary_measurements.get(platform, set()))
+            metric = provenance["platforms"].get(platform) or {}
+            # Preserve the legacy display population, but known snapshots follow
+            # their stored platform and only all-NULL rows use an explicit channel
+            # inference. Invalid rows are excluded from both populations.
+            facts["stat_rows"] = int(metric.get("known", 0)) + int(metric.get("legacy_inferred", 0))
+            facts["measured_posts"] = int(metric.get("measured_posts", 0))
+            facts["measured_with_signal"] = int(metric.get("measured_with_signal", 0))
+            latest_values = [metric.get("last_known_at"), metric.get("last_legacy_at")]
+            parsed_latest = [datetime.fromisoformat(value) for value in latest_values if value]
+            facts["latest_snapshot_at"] = max(parsed_latest) if parsed_latest else None
+            facts["trusted_measured"] = int(metric.get("trusted_measured", 0))
+            facts["trusted_with_signal"] = int(metric.get("trusted_with_signal", 0))
+            facts["trusted_coverage"] = metric.get("trusted_coverage")
+            facts["published_materials"] = int(metric.get("published_materials", 0))
+            facts["conflicting_materials"] = int(metric.get("conflicting_materials", 0))
+            facts["legacy_inferred"] = int(metric.get("legacy_inferred", 0))
+            facts["known_stat_rows"] = int(metric.get("known", 0))
+            facts["provenance_evidence"] = metric.get("evidence", "CODE_VERIFIED")
+            facts["inferred_origin"] = metric.get("inferred_origin")
             latest = facts.pop("latest_snapshot_at")
             latest_iso = None
             if latest is not None:
@@ -712,7 +711,9 @@ def measurement_coverage(*, now: datetime | None = None) -> dict[str, Any]:
     # together, because dropping the unproven rows from the denominator and
     # saying nothing would make the number look better, which is not the same
     # thing as making it true.
-    coverage = _ratio(totals["measured_posts"], totals["published"])
+    # The denominator counts primary published posts. Destination-material and
+    # draft snapshots remain display counts, never extra primary publications.
+    coverage = _ratio(totals["measured_published"], totals["published"])
     coverage_evidenced = _ratio(
         totals["measured_evidenced"],
         totals["published_evidenced"] + totals["published_unrulled"],
@@ -723,6 +724,7 @@ def measurement_coverage(*, now: datetime | None = None) -> dict[str, Any]:
         "totals": totals,
         "coverage": coverage,
         "coverage_evidenced": coverage_evidenced,
+        "provenance": provenance,
         "gaps": [
             {
                 "platform": row["platform"],

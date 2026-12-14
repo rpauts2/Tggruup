@@ -1,19 +1,46 @@
-"""Paired, non-publishing evaluation of the editorial strategist."""
+"""Paired, non-publishing evaluation of the editorial strategist.
+
+Offline corpus usage (no settings, database, provider or persistence):
+
+    report = run_offline_benchmark(
+        Path("tests/fixtures/editorial_benchmark.json"), evaluator=my_evaluator,
+    )
+
+``my_evaluator(case, *, strategy_enabled)`` is a synchronous, offline callable.
+It receives the same fixed inputs in each arm and must return ``passed`` (bool),
+``quality_index`` and ``verified_ratio`` (finite 0..1), the exact ordered
+``source_urls``, ``calls`` (nonnegative int), and optional ``latency_ms`` and
+``currency_cost`` (nonnegative finite values or None). These are supplied
+measurements, not scores invented by this harness. The evaluator owns generation
+and evaluation; it must not perform network, publishing or production DB actions.
+Input mutation and incomplete evaluations invalidate the pair. Wall time is not
+measured: latency is evaluator-supplied, so fixed offline runs are reproducible.
+Corpus/input hashes cover canonical JSON, including complete source texts.
+Fixture summaries never establish online model quality or live lift and are
+excluded from the existing online CLI/API benchmark history.
+"""
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import random
 import re
 import uuid
+from collections.abc import Callable
+from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
 from statistics import mean
 from typing import Any
+from urllib.parse import urlsplit
 
 from sqlalchemy import select
 
 from tgfarm.core.settings import get_settings
-from tgfarm.db.models import AIUsage, Cluster as ClusterRow, RawItem as RawItemRow
+from tgfarm.db.models import AIUsage
+from tgfarm.db.models import Cluster as ClusterRow
+from tgfarm.db.models import RawItem as RawItemRow
 from tgfarm.db.session import session_scope
 
 SCHEMA_VERSION = 1
@@ -131,12 +158,17 @@ def _read_records(directory: Path) -> list[dict[str, Any]]:
             payload = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if isinstance(payload, dict) and payload.get("schema_version") == SCHEMA_VERSION:
+        if (
+            isinstance(payload, dict)
+            and payload.get("schema_version") == SCHEMA_VERSION
+            and payload.get("evidence_kind") != "offline_fixture"
+        ):
             records.append(payload)
     return records
 
 
 def summarize_records(records: list[dict[str, Any]]) -> dict[str, Any]:
+    records = [row for row in records if row.get("evidence_kind") != "offline_fixture"]
     valid = [row for row in records if row.get("status") == "completed"]
     winners = [str(row.get("winner") or "tie") for row in valid]
     deltas = [
@@ -239,6 +271,454 @@ def aggregate_benchmarks(directory: Path | None = None) -> dict[str, Any]:
             "inconclusive_reasons": list(row.get("inconclusive_reasons") or [])[:3],
         })
     return {**summary, "recent_runs": recent}
+
+
+def _json_digest(value: Any) -> str:
+    encoded = json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def load_offline_corpus(path: Path) -> dict[str, Any]:
+    """Read and validate synthetic cases without consulting farm configuration."""
+    try:
+        corpus = json.loads(Path(path).read_text(encoding="utf-8"))
+        if not isinstance(corpus, dict) or corpus.get("schema_version") != 1:
+            raise ValueError("schema")
+        if corpus.get("provenance") != "synthetic":
+            raise ValueError("provenance")
+        cases = corpus.get("cases")
+        if not isinstance(cases, list) or not cases:
+            raise ValueError("cases")
+        identities: set[str] = set()
+        for case in cases:
+            if not isinstance(case, dict) or not isinstance(case.get("expected"), dict):
+                raise ValueError("case container")
+            case_id = case["case_id"]
+            if not isinstance(case_id, str) or not case_id.strip() or case_id in identities:
+                raise ValueError("case identity")
+            identities.add(case_id)
+            if datetime.fromisoformat(case["as_of"]).tzinfo is None:
+                raise ValueError("fixed reference time")
+            if not isinstance(case.get("tags"), list) or not case["tags"]:
+                raise ValueError("tags")
+            checks = case["expected"]["checks"]
+            if not isinstance(checks, list) or not checks or not all(
+                isinstance(check, str) and check.strip() for check in checks
+            ):
+                raise ValueError("checks")
+            sources = case["sources"]
+            if not isinstance(sources, list) or not sources:
+                raise ValueError("sources")
+            source_ids: set[str] = set()
+            source_urls: set[str] = set()
+            for source in sources:
+                if not isinstance(source, dict):
+                    raise ValueError("source container")
+                source_id, url = source["source_id"], source["url"]
+                if not isinstance(source_id, str) or not source_id or source_id in source_ids:
+                    raise ValueError("source identity")
+                if not isinstance(url, str) or url in source_urls:
+                    raise ValueError("source URL")
+                parsed = urlsplit(url)
+                if (parsed.scheme != "https" or parsed.username or parsed.password
+                        or not (parsed.hostname or "").endswith(".example.invalid")):
+                    raise ValueError("synthetic URL")
+                source_ids.add(source_id)
+                source_urls.add(url)
+                if source["provenance"] != "synthetic":
+                    raise ValueError("source provenance")
+                if not all(isinstance(source[key], str) and source[key].strip()
+                           for key in ("title", "text")):
+                    raise ValueError("source text")
+        _json_digest(corpus)  # Reject nonfinite JSON anywhere in the input.
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        raise AgentBenchmarkError("Invalid synthetic offline benchmark corpus.") from exc
+    return corpus
+
+
+def _finite_number(value: Any) -> bool:
+    if type(value) not in (int, float):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+_REPLAY_GATES = {
+    "structure", "language", "length", "vocabulary", "links", "source_freshness",
+    "copyright", "facts", "disclaimer", "redundancy", "cliches",
+    "tone", "relevance", "quality", "uniqueness",
+}
+# Reproduction is a measured subcheck; its rejecting gate remains copyright.
+_REPLAY_SCORE_KEYS = _REPLAY_GATES | {"source_reproduction"}
+_REPLAY_CHECKS = {"exact_source_urls", "passed", "failed_gate", "numeric_audit_failed", "date_audit_failed"}
+_REPLAY_STAGES = {"s4_draft", "s4_verify", "s4_strategy"} | S5_STAGES
+
+
+def _valid_pipeline_evidence(value: dict[str, Any], urls: list[str]) -> bool:
+    evidence = value["pipeline_evidence"]
+    keys = {"measurement_kind", "as_of", "failed_gate", "scores", "stage_counts",
+            "review_provenance", "claims", "checks", "semantic_quality"}
+    if not isinstance(evidence, dict) or evidence.keys() != keys:
+        return False
+    if evidence["measurement_kind"] != "scripted_replay" or evidence["semantic_quality"] != "UNKNOWN":
+        return False
+    try:
+        if datetime.fromisoformat(evidence["as_of"]).utcoffset() is None:
+            return False
+        _json_digest(evidence)
+    except (ValueError, TypeError):
+        return False
+    gate = evidence["failed_gate"]
+    if gate is not None and (not isinstance(gate, str) or gate not in _REPLAY_GATES):
+        return False
+    if value["passed"] != (gate is None):
+        return False
+    checks, counts, scores = evidence["checks"], evidence["stage_counts"], evidence["scores"]
+    if (
+        not isinstance(checks, dict) or checks.keys() != _REPLAY_CHECKS
+        or any(type(check) is not bool for check in checks.values())
+        or not isinstance(counts, dict) or not counts.keys() <= _REPLAY_STAGES
+        or any(type(count) is not int or count != 1 for count in counts.values())
+        or not {"s4_draft", "s4_verify"} <= counts.keys()
+        or not isinstance(scores, dict) or not scores or not scores.keys() <= _REPLAY_SCORE_KEYS
+        or any(not _finite_number(score) or not 0 <= score <= 1 for score in scores.values())
+    ):
+        return False
+    provenance = evidence["review_provenance"]
+    if (
+        not isinstance(provenance, dict) or not provenance.keys() <= {"ai", "tone", "relevance", "quality"}
+        or any(item != "online" for item in provenance.values())
+    ):
+        return False
+    critic_order = ("tone", "relevance", "quality")
+    required_critics = (
+        critic_order if value["passed"] or gate == "uniqueness"
+        else critic_order[:critic_order.index(gate) + 1] if gate in critic_order
+        else ()
+    )
+    if any(f"s5_{critic}" not in counts for critic in required_critics):
+        return False
+    if required_critics and gate != "tone" and not provenance:
+        return False
+    if "ai" not in provenance and any(
+        critic not in provenance for critic in required_critics
+        if critic != gate  # a rejecting critic is represented by report.gate
+    ):
+        return False
+    claims = evidence["claims"]
+    if not isinstance(claims, list) or not claims:
+        return False
+    for claim in claims:
+        if (
+            not isinstance(claim, dict) or claim.keys() != {"claim", "source_url", "verified", "note"}
+            or not isinstance(claim["claim"], str) or not claim["claim"].strip()
+            or claim["source_url"] not in urls or type(claim["verified"]) is not bool
+            or claim["note"] not in (None, "numeric_audit", "date_audit")
+        ):
+            return False
+    return (
+        value["quality_index"] == round(mean(scores.values()), 4)
+        and value["verified_ratio"] == round(sum(c["verified"] for c in claims) / len(claims), 4)
+        and value["calls"] == sum(counts.values())
+    )
+
+
+def _offline_metrics(value: Any, source_urls: list[str]) -> dict[str, Any] | None:
+    if not isinstance(value, dict) or type(value.get("passed")) is not bool:
+        return None
+    for key in ("quality_index", "verified_ratio"):
+        number = value.get(key)
+        if not _finite_number(number) or not 0 <= number <= 1:
+            return None
+    if value.get("source_urls") != source_urls:
+        return None
+    calls = value.get("calls")
+    if type(calls) is not int or calls < 0:
+        return None
+    for key in ("latency_ms", "currency_cost"):
+        number = value.get(key)
+        if number is not None and (
+            not _finite_number(number) or number < 0
+        ):
+            return None
+    metrics = {
+        "passed": value["passed"],
+        "quality_index": value["quality_index"],
+        "verified_ratio": value["verified_ratio"],
+        "source_urls": list(source_urls),
+        "calls": calls,
+        "latency_ms": value.get("latency_ms"),
+        "currency_cost": value.get("currency_cost"),
+    }
+    if "pipeline_evidence" in value:
+        if not _valid_pipeline_evidence(value, source_urls):
+            return None
+        metrics["pipeline_evidence"] = deepcopy(value["pipeline_evidence"])
+    return metrics
+
+
+async def replay_pipeline_case(
+    case: dict[str, Any],
+    *,
+    strategy_enabled: bool,
+    stage_events: Callable[[str], list[dict[str, Any]]],
+) -> dict[str, Any]:
+    """Evaluate actual S4/S5 under a caller-owned isolated scripted runtime.
+
+    This is not a standalone offline command. The test runtime must provide
+    a temporary source archive, scripted provider/policy, and a clock frozen
+    to ``as_of`` before calling. This adapter never patches service globals.
+    Its stage reader supplies completed policy events for this arm only.
+    Scripted critics test plumbing; their scores do not measure model quality.
+    """
+    settings = get_settings()
+    if (
+        not callable(stage_events) or settings.mode != "off"
+        or str(settings.llm_providers).strip().lower() != "offline"
+    ):
+        raise AgentBenchmarkError("An isolated off-mode replay runtime is required.")
+    if type(strategy_enabled) is not bool:
+        raise AgentBenchmarkError("Pipeline replay strategy must be a boolean.")
+    from tgfarm.config import Persona
+    from tgfarm.core.schemas import ItemScored
+    from tgfarm.s3_router import ChannelPlan
+    from tgfarm.s4_generation import generate
+    from tgfarm.s5_quality import evaluate
+    from tgfarm.s10_format import FormatPlan
+
+    try:
+        as_of = datetime.fromisoformat(case["as_of"])
+        if as_of.utcoffset() is None or case["replay"]["measurement_kind"] != "scripted_replay":
+            raise ValueError("replay metadata")
+        persona = Persona.from_dict(deepcopy(case["persona"]))
+        format_plan = FormatPlan(**deepcopy(case["format"]))
+        items = [ItemScored(
+            source_id=source["source_id"], external_id=source["source_id"],
+            url=source["url"], title=source["title"], text=source["text"],
+            lang=persona.language,
+            published_at=(datetime.fromisoformat(source["published_at"])
+                          if source["published_at"] is not None else None),
+        ) for source in case["sources"]]
+        expected = case["expected"]["pipeline"]
+        if (
+            not isinstance(expected, dict)
+            or expected.keys() != {"passed", "failed_gate", "numeric_audit_failed", "date_audit_failed"}
+            or any(type(expected[key]) is not bool for key in (
+                "passed", "numeric_audit_failed", "date_audit_failed",
+            ))
+            or (expected["failed_gate"] is not None and (
+                not isinstance(expected["failed_gate"], str)
+                or expected["failed_gate"] not in _REPLAY_GATES
+            ))
+        ):
+            raise ValueError("expected verdict")
+    except (KeyError, TypeError, ValueError) as exc:
+        raise AgentBenchmarkError("Invalid isolated pipeline replay case.") from exc
+    arm = "strategy" if strategy_enabled else "control"
+    scope = f"replay:{case['case_id']}:{arm}"
+    # Ignore prior invocations of the same fixed case, without using wall time.
+    previous = stage_events(scope)
+    if not isinstance(previous, list) or any(not isinstance(event, dict) for event in previous):
+        raise AgentBenchmarkError("Pipeline replay incomplete: invalid stage evidence.")
+    before = len(previous)
+    plan = ChannelPlan(case["case_id"], persona.id, persona, case["angle"], 1.0)
+    draft = await generate(
+        plan, items, format_plan, strategy_enabled=strategy_enabled,
+        holdout_override=False, examples_override=[], hook_style_override="fact",
+        usage_scope=scope,
+    )
+    report = await evaluate(
+        draft, persona, generation_provider=draft.generation_provider, usage_scope=scope,
+    )
+    current = stage_events(scope)
+    if not isinstance(current, list) or any(not isinstance(event, dict) for event in current):
+        raise AgentBenchmarkError("Pipeline replay incomplete: invalid stage evidence.")
+    events = current[before:]
+    counts: dict[str, int] = {}
+    for event in events:
+        if event.get("scope") == scope and event.get("used") is True:
+            stage = str(event.get("stage") or "")
+            counts[stage] = counts.get(stage, 0) + 1
+    required = {"s4_draft", "s4_verify"}
+    if strategy_enabled:
+        required.add("s4_strategy")
+    critic_order = ("tone", "relevance", "quality")
+    if report.passed:
+        required.update(S5_STAGES)
+    elif report.gate in critic_order:
+        required.update(f"s5_{gate}" for gate in critic_order[:critic_order.index(report.gate) + 1])
+    if (
+        any(counts.get(stage, 0) != 1 for stage in required)
+        or draft.generation_provider == "offline"
+        or not draft.claims
+        or (strategy_enabled and draft.editorial_strategy.get("status") != "planned")
+        or any(value in {"fallback", "skipped"} for value in report.review_provenance.values())
+        or not report.scores
+    ):
+        raise AgentBenchmarkError("Pipeline replay incomplete: missing or fallback stage.")
+    source_urls = [item.url for item in items]
+    draft_urls = [source["url"] for source in draft.sources]
+    if draft_urls != source_urls:
+        raise AgentBenchmarkError("Pipeline replay incomplete: attached source URLs changed.")
+    numeric_failed = any(c.note == "numeric_audit" and not c.verified for c in draft.claims)
+    date_failed = any(c.note == "date_audit" and not c.verified for c in draft.claims)
+    evidence = {
+        "measurement_kind": "scripted_replay",
+        "as_of": case["as_of"],
+        "failed_gate": report.gate,
+        "scores": dict(report.scores),
+        "stage_counts": counts,
+        "review_provenance": dict(report.review_provenance),
+        "claims": [claim.model_dump() for claim in draft.claims],
+        "checks": {
+            "exact_source_urls": draft_urls == source_urls,
+            "passed": report.passed == expected["passed"],
+            "failed_gate": report.gate == expected["failed_gate"],
+            "numeric_audit_failed": numeric_failed == expected["numeric_audit_failed"],
+            "date_audit_failed": date_failed == expected["date_audit_failed"],
+        },
+        "semantic_quality": "UNKNOWN",
+    }
+    metrics = _draft_metrics(draft, report)
+    return {
+        "passed": report.passed, "quality_index": metrics["quality_index"],
+        "verified_ratio": metrics["verified_ratio"], "source_urls": draft_urls,
+        "calls": len(events), "currency_cost": None, "latency_ms": None,
+        "pipeline_evidence": evidence,
+    }
+
+
+def run_pipeline_replay(
+    path: Path,
+    *,
+    prepare_case: Callable[..., None],
+    stage_events: Callable[[str], list[dict[str, Any]]],
+) -> dict[str, Any]:
+    """Pair real consumers in an explicitly prepared, isolated test runtime.
+
+    The caller owns all isolation; neither ``off`` nor this function replaces
+    provider injection, a temporary DB and a frozen clock. Never call from a
+    running service. Regression checks and scripted quality are separate facts.
+    """
+    import asyncio
+
+    if not callable(prepare_case) or not callable(stage_events):
+        raise AgentBenchmarkError("An isolated replay preparation callable is required.")
+
+    def evaluator(case, *, strategy_enabled):
+        prepare_case(case, strategy_enabled=strategy_enabled)
+        return asyncio.run(replay_pipeline_case(
+            case, strategy_enabled=strategy_enabled, stage_events=stage_events,
+        ))
+
+    report = run_offline_benchmark(path, evaluator=evaluator)
+    checks = [
+        check
+        for record in report["records"] if record["status"] == "completed"
+        for arm in ("control", "strategy")
+        for check in record[arm]["pipeline_evidence"]["checks"].values()
+    ]
+    report.update(
+        regression_checks_total=len(checks),
+        regression_checks_failed=sum(not check for check in checks),
+        regression_checks_passed=(
+            False if any(not check for check in checks)
+            else True if checks and report["valid_pairs"] == len(report["records"])
+            else None
+        ),
+    )
+    return report
+
+
+def run_offline_benchmark(
+    path: Path,
+    *,
+    evaluator: Callable[..., dict[str, Any]],
+) -> dict[str, Any]:
+    """Run paired synthetic checks; return a report, without writing artifacts.
+
+    Only completed pairs contribute to means and usage totals. A missing cost
+    or latency in any completed arm leaves that arm's total unknown (None).
+    A total exceeding finite numeric representation is also unknown.
+    Errors expose their class, never evaluator exception text.
+    """
+    if not callable(evaluator):
+        raise AgentBenchmarkError("An offline evaluator callable is required.")
+    corpus = load_offline_corpus(path)
+    records: list[dict[str, Any]] = []
+    for case in corpus["cases"]:
+        urls = [source["url"] for source in case["sources"]]
+        row: dict[str, Any] = {
+            "schema_version": SCHEMA_VERSION,
+            "evidence_kind": "offline_fixture",
+            "case_id": case["case_id"],
+            "input_sha256": _json_digest(case),
+            "source_urls": urls,
+            "inconclusive_reasons": [],
+        }
+        for arm, enabled in (("control", False), ("strategy", True)):
+            arm_input = deepcopy(case)
+            try:
+                evaluation = evaluator(arm_input, strategy_enabled=enabled)
+            except Exception as exc:  # noqa: BLE001 - safe per-arm failure report
+                row["inconclusive_reasons"].append(f"{arm}: evaluator raised {type(exc).__name__}")
+                continue
+            if arm_input != case:
+                row["inconclusive_reasons"].append(f"{arm}: input mutated")
+                continue
+            metrics = _offline_metrics(evaluation, urls)
+            if metrics is not None and "pipeline_evidence" in metrics:
+                evidence = metrics["pipeline_evidence"]
+                if (
+                    evidence["as_of"] != case["as_of"]
+                    or ("s4_strategy" in evidence["stage_counts"]) != enabled
+                ):
+                    metrics = None
+            if metrics is None:
+                row["inconclusive_reasons"].append(f"{arm}: invalid evaluation")
+                continue
+            row[arm] = metrics
+        row["status"] = "inconclusive" if row["inconclusive_reasons"] else "completed"
+        if row["status"] == "completed":
+            row["quality_delta"] = round(
+                row["strategy"]["quality_index"] - row["control"]["quality_index"], 4,
+            )
+            row["winner"] = _winner(row["control"], row["strategy"])
+        records.append(row)
+
+    # Reuse numerical aggregation on local projections only. Original fixture
+    # records retain their label and cannot enter online aggregate_benchmarks.
+    summary = summarize_records([
+        {key: value for key, value in row.items() if key != "evidence_kind"}
+        for row in records
+    ])
+    for arm in ("control", "strategy"):
+        valid = [row[arm] for row in records if row["status"] == "completed"]
+        totals: dict[str, Any] = {}
+        for key in ("calls", "latency_ms", "currency_cost"):
+            total = None
+            if valid and all(item[key] is not None for item in valid):
+                try:
+                    candidate = sum(item[key] for item in valid)
+                except OverflowError:
+                    candidate = None
+                if _finite_number(candidate):
+                    total = candidate
+            totals[key] = total
+        summary[f"{arm}_usage"] = totals
+    summary.update({
+        "evidence_kind": "offline_fixture",
+        "corpus_sha256": _json_digest(corpus),
+        "conclusion": "fixture_only" if summary["valid_pairs"] >= MIN_PAIRS_FOR_SIGNAL
+        else "insufficient_sample",
+        "live_lift": "UNKNOWN",
+        "publishing_attempted": False,
+        "drafts_persisted": False,
+        "records": records,
+    })
+    return summary
 
 
 async def run_paired_benchmark(

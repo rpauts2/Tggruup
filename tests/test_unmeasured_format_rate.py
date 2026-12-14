@@ -35,9 +35,8 @@ Two consequences are pinned here rather than discovered late:
   A ``None`` there may not disturb ``_relative_quality``, ``_shrink_quality``, the
   note, or ``s4_generation.durable_format_preference``'s refusal.
 
-Hermetic by construction: throwaway platform names, so the platform
-``format_performance`` measures contains only these rows; format names no other file
-can seed; an autouse fixture that deletes every row this file creates.
+Hermetic by construction: a temporary database per test; real supported identities
+for trusted decisions and synthetic platforms for explicit legacy display cases.
 
 """
 
@@ -48,9 +47,11 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import delete, select
+from sqlalchemy import create_engine, delete, select
+from sqlalchemy.orm import sessionmaker
 
-from tgfarm.db.models import Channel, LearningMemory, Post, PostStat
+from tgfarm.db import session as session_mod
+from tgfarm.db.models import Base, Channel, CrosspostLog, LearningMemory, Post, PostStat
 from tgfarm.db.session import session_scope
 from tgfarm.s4_generation import durable_format_preference
 from tgfarm.s8_analytics import formats as formats_module
@@ -73,15 +74,20 @@ DEAD = 30.0
 #: The row shape ``/api/metrics/formats`` has always published per format: the keys
 #: are a contract, only the value under ``avg_engagement`` became honest.
 LEGACY_ROW_KEYS = {"format", "published", "measured", "avg_engagement", "reliable", "n"}
+PROVENANCE_ROW_KEYS = {"trusted_measured", "legacy_measured", "invalid_snapshots", "provenance"}
 
 _seeded_channels: list[str] = []
 _seeded_keys: list[str] = []
 
 
 @pytest.fixture(autouse=True)
-def _clean_seeded_rows(monkeypatch):
+def _clean_seeded_rows(monkeypatch, tmp_path):
     """Throwaway rows, and a threshold no local ``.env`` can move."""
     monkeypatch.setattr(formats_module, "_configured_stale_after_days", lambda: STALE_AFTER_DAYS)
+    engine = create_engine(f"sqlite:///{(tmp_path / 'unmeasured.db').as_posix()}")
+    Base.metadata.create_all(engine)
+    monkeypatch.setattr(session_mod, "_engine", engine)
+    monkeypatch.setattr(session_mod, "_SessionFactory", sessionmaker(bind=engine, expire_on_commit=False))
     yield
     with session_scope() as session:
         session.execute(delete(LearningMemory).where(LearningMemory.key.in_(_seeded_keys)))
@@ -97,6 +103,7 @@ def _clean_seeded_rows(monkeypatch):
         session.execute(delete(Channel).where(Channel.id.in_(_seeded_channels)))
     _seeded_channels.clear()
     _seeded_keys.clear()
+    engine.dispose()
 
 
 def _name(kind: str) -> str:
@@ -133,14 +140,35 @@ def _publish(
         )
         session.add(post)
         session.flush()
+        platform = session.get(Channel, channel_id).platform
+        if platform in {"telegram", "dzen", "vk"}:
+            post.tg_chat_id = -100901 if platform == "telegram" else None
+            post.tg_message_id = post.id if platform == "telegram" else None
+            material = (
+                f"tg:-100901:{post.id}" if platform == "telegram" else
+                f"https://vk.com/wall-901_{post.id}" if platform == "vk" else
+                f"https://dzen.ru/a/article_{post.id}"
+            )
+            url = f"https://t.me/c/901/{post.id}" if platform == "telegram" else material
+            session.add(CrosspostLog(post_public_id=post.public_id, platform=platform,
+                                     status="posted", url=url, remote_id=str(post.id)))
         if engagement is not None:
+            observed = datetime.now(UTC) - timedelta(days=collected_days_ago)
+            identity = (
+                {"platform": platform, "material_key": material,
+                 "collector": {"telegram": "tg_mtproto_v1", "vk": "vk_wall_v1",
+                               "dzen": "dzen_studio_v1"}[platform],
+                 "observed_day": observed.date().isoformat()}
+                if platform in {"telegram", "dzen", "vk"} else {}
+            )
             session.add(
                 PostStat(
                     post_id=post.id,
+                    **identity,
                     reactions=engagement,
                     comments=0,
                     forwards=0,
-                    collected_at=datetime.now(UTC) - timedelta(days=collected_days_ago),
+                    collected_at=observed,
                 )
             )
 
@@ -308,7 +336,7 @@ def test_planner_history_hands_the_planner_no_rate_for_an_unmeasured_format():
     never = _name("news")
     dead = _name("stat")
     _seed(platform, never, measured=0, unmeasured=2, engagement=0)
-    _seed(platform, dead, measured=3, unmeasured=0, engagement=999, collected_days_ago=DEAD)
+    _seed("telegram", dead, measured=3, unmeasured=0, engagement=999, collected_days_ago=DEAD)
 
     history = planner_history(platform, days=WINDOW_DAYS)
 
@@ -319,9 +347,11 @@ def test_planner_history_hands_the_planner_no_rate_for_an_unmeasured_format():
     assert history[never]["evidence_status"] == EVIDENCE_NEVER
     # an unknown platform has no publication rule, so nothing is disproved here
     assert history[never]["publication_evidence"] == EVIDENCE_UNRULLED
-    # measured but dead: no live sample, so no rate, and the dead count is named
-    assert history[dead]["measured"] == 0 and history[dead]["stale_measured"] == 3
-    assert history[dead]["avg_engagement"] is None
+    # Unknown publication rules and trusted observation provenance are distinct:
+    # unsupported platforms cannot supply the separate measured-but-dead cohort.
+    dead_history = planner_history("telegram", days=WINDOW_DAYS)
+    assert dead_history[dead]["measured"] == 0 and dead_history[dead]["stale_measured"] == 3
+    assert dead_history[dead]["avg_engagement"] is None
 
 
 # --------------------------------------------------------------- the lesson write
@@ -346,7 +376,7 @@ def test_a_lesson_of_dead_snapshots_carries_no_live_average():
     The row still records the three measurements it has, and every reader that
     needs a number still gets one — the live average is the only absent value.
     """
-    platform = _name("dzen")
+    platform = "dzen"
     fmt = _name("news")
     channel = _seed(platform, fmt, measured=3, unmeasured=0, engagement=60, collected_days_ago=DEAD)
 
@@ -381,7 +411,7 @@ def test_a_lesson_of_dead_snapshots_carries_no_live_average():
 
 def test_a_mixed_lesson_keeps_its_real_live_average():
     """A live snapshot exists, so the lesson must carry its average, not ``None``."""
-    platform = _name("telegram")
+    platform = "telegram"
     fmt = _name("stat")
     _seed(platform, fmt, measured=2, unmeasured=0, engagement=40)
     channel = _seed(platform, fmt, measured=2, unmeasured=0, engagement=4, collected_days_ago=DEAD)
@@ -404,7 +434,7 @@ def test_an_unmeasured_format_does_not_dilute_the_platform_baseline():
     this change and contributes nothing after it, so the value is identical — which
     is what «removing a fabricated number, not redefining a denominator» means.
     """
-    platform = _name("vk")
+    platform = "vk"
     measured = _name("news")
     silent = _name("stat")
     channel = _channel(platform)
@@ -459,4 +489,4 @@ def test_the_formats_endpoint_sends_null_for_a_format_it_never_measured():
     assert row["measured"] == 0
     assert row["avg_engagement"] is None
     assert body["measurement"][fmt]["fresh_avg_engagement"] is None
-    assert set(row) == LEGACY_ROW_KEYS
+    assert set(row) == LEGACY_ROW_KEYS | PROVENANCE_ROW_KEYS

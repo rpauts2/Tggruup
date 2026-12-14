@@ -43,12 +43,18 @@ def test_daily_err_uses_views_denominator_and_replaces_existing_rate(views, reac
     published = datetime.now(UTC) - timedelta(hours=2)
     with session_scope() as session:
         post = Post(
-            public_id="daily", channel_id="honesty", status="published", published_at=published
+            public_id="daily", channel_id="honesty", status="published", published_at=published,
+            tg_chat_id=-100901, tg_message_id=1,
         )
         session.add(post)
         session.flush()
         if views is not None:
-            session.add(PostStat(post_id=post.id, views=views, reactions=reactions))
+            observed = datetime.now(UTC)
+            session.add(PostStat(
+                post_id=post.id, views=views, reactions=reactions, platform="telegram",
+                collector="tg_mtproto_v1", material_key="tg:-100901:1",
+                observed_day=observed.date().isoformat(), collected_at=observed,
+            ))
         session.add(
             ChannelStat(channel_id="honesty", day=published.strftime("%Y-%m-%d"), err=0.5)
         )

@@ -178,7 +178,12 @@ def test_a_broken_mistake_read_warns_and_keeps_the_other_lessons(monkeypatch, ca
 
     _stub_other_lessons(monkeypatch)
     monkeypatch.setattr(s12_learning, "angle_performance", lambda days, channel_id=None: {
-        "news": {"n": 9, "quality": 0.9}, "explainer": {"n": 6, "quality": 0.4},
+        "news": {"n": 9, "quality": 0.9, "provenance": {
+            "version": "metric-provenance-v1", "cohort": "trusted_primary", "materials": 9,
+        }},
+        "explainer": {"n": 6, "quality": 0.4, "provenance": {
+            "version": "metric-provenance-v1", "cohort": "trusted_primary", "materials": 6,
+        }},
     })
     monkeypatch.setattr(s12_learning, "_upsert", capture)
     monkeypatch.setattr(s12_learning, "session_scope", broken_session)

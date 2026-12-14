@@ -46,8 +46,15 @@ def _publish(public_id, hour, counts):
         )
         session.add(post)
         session.flush()
+        post.tg_chat_id = -100901
+        post.tg_message_id = post.id
         if counts is not None:
-            session.add(PostStat(post_id=post.id, **counts))
+            observed = datetime.now(UTC)
+            session.add(PostStat(
+                post_id=post.id, platform="telegram", collector="tg_mtproto_v1",
+                material_key=f"tg:-100901:{post.id}", observed_day=observed.date().isoformat(),
+                collected_at=observed, **counts,
+            ))
 
 
 def test_s12_persisted_missing_quality_is_excluded_from_slot_scores_and_confidence(temporary_database):
@@ -73,6 +80,8 @@ def test_s12_persisted_missing_quality_is_excluded_from_slot_scores_and_confiden
         assert row["value"] == {
             "hour": int(hour), "n": 3, "quality": score,
             "observed_quality": observed, "baseline": 0.05,
+            "_metric_provenance": {"version": "metric-provenance-v1",
+                                   "cohort": "trusted_primary", "materials": 3},
         }
     fleet = s8_analytics.fleet_summary(14)
     assert (fleet["posts"], fleet["measured"], fleet["unmeasured_posts"]) == (10, 9, 1)
@@ -94,6 +103,8 @@ def test_s12_direct_unmeasured_quality_cannot_supply_hourly_evidence(temporary_d
         PostMetrics(
             post_public_id=f"direct-{hour}-{i}", channel_id=CHANNEL, angle="news",
             published_at=published.replace(hour=hour), measured=measured, views=30,
+            trusted=measured, provenance="metric-provenance-v1" if measured else "UNKNOWN",
+            platform="telegram", material_key=f"tg:-100901:{hour * 10 + i + 1}",
         )
         for hour, measured in [(1, False), (2, True)]
         for i in range(3)
@@ -118,6 +129,8 @@ def test_s12_direct_none_and_real_quality_mix_excludes_none_from_mean(temporary_
         PostMetrics(
             post_public_id=f"none-2-{i}", channel_id=CHANNEL, angle="news",
             published_at=published.replace(hour=2), measured=True,
+            trusted=True, provenance="metric-provenance-v1", platform="telegram",
+            material_key=f"tg:-100901:{21 + i}",
             views=30, impressions=100, opens=-1,
         )
         for i in range(3)
@@ -125,6 +138,8 @@ def test_s12_direct_none_and_real_quality_mix_excludes_none_from_mean(temporary_
         PostMetrics(
             post_public_id=f"real-3-{i}", channel_id=CHANNEL, angle="news",
             published_at=published.replace(hour=3), measured=True,
+            trusted=True, provenance="metric-provenance-v1", platform="telegram",
+            material_key=f"tg:-100901:{31 + i}",
             views=30, reactions=3,
         )
         for i in range(3)

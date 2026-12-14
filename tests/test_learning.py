@@ -112,6 +112,10 @@ def test_learning_records_shrunk_quality_in_a_kind_that_has_a_reader(monkeypatch
         "lucky": {"n": 3, "quality": 0.99, "er": 0.05, "ctr": 0.12},
         "stable": {"n": 30, "quality": 0.60, "er": 0.04, "ctr": 0.10},
     }
+    for row in perf.values():
+        row["provenance"] = {
+            "version": "metric-provenance-v1", "cohort": "trusted_primary", "materials": row["n"],
+        }
     monkeypatch.setattr(s12_learning, "angle_performance", lambda days, channel_id=None: dict(perf))
     monkeypatch.setattr(s12_learning, "hook_style_performance", lambda days, channel_id=None: {})
     monkeypatch.setattr(s12_learning, "recent_metrics", lambda days: [])
@@ -126,10 +130,15 @@ def test_learning_records_shrunk_quality_in_a_kind_that_has_a_reader(monkeypatch
     baseline, evidence = _confidence_weighted_qualities(perf)
     assert baseline < 0.99
     tactic = next(row for row in writes if row["kind"] == "tactic" and row["key"] == "best_angle")
-    assert tactic["value"] == {"angle": "lucky"}
+    assert tactic["value"] == {"angle": "lucky", "_metric_provenance": {
+        "version": "metric-provenance-v1", "cohort": "trusted_primary", "materials": 3,
+    }}
     assert tactic["score"] == pytest.approx(evidence["lucky"]["quality"])
     assert tactic["score"] < 0.99, "the raw streak was stored instead of the shrunk estimate"
     assert tactic["confidence"] == pytest.approx(_sample_confidence(3))
     strategy = next(row for row in writes if row["kind"] == "strategy" and row["key"] == "angle_weights")
     assert strategy["sample_size"] == 33
-    assert sum(strategy["value"].values()) == pytest.approx(1.0, abs=0.002)
+    assert sum(strategy["value"]["weights"].values()) == pytest.approx(1.0, abs=0.002)
+    assert strategy["value"]["_metric_provenance"] == {
+        "version": "metric-provenance-v1", "cohort": "trusted_primary", "materials": 33,
+    }

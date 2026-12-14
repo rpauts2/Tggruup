@@ -18,12 +18,14 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import delete, select
+from sqlalchemy import create_engine, delete, select
+from sqlalchemy.orm import sessionmaker
 
 from tgfarm import s4_generation
 from tgfarm.config import Persona
 from tgfarm.core.schemas import Cluster, ItemScored
-from tgfarm.db.models import Channel, LearningMemory, Post, PostStat, RawItem
+from tgfarm.db.models import Base, Channel, CrosspostLog, LearningMemory, Post, PostStat, RawItem
+from tgfarm.db import session as session_mod
 from tgfarm.db.models import Cluster as ClusterRow
 from tgfarm.db.session import session_scope
 from tgfarm.s4_generation import durable_format_preference, format_plan_for
@@ -46,8 +48,18 @@ _seeded_clusters: list[str] = []
 
 
 def _unique(platform: str) -> str:
-    """A platform name no other module's fixture writes to (shared session DB)."""
-    return f"{platform}_{uuid4().hex[:8]}".lower()[:32]
+    """Real collector platforms; function-scoped DB isolates the fixture."""
+    return {"reddit": "vk", "ok": "vk"}.get(platform, platform if platform in {"vk", "dzen", "telegram"} else "telegram")
+
+
+@pytest.fixture(autouse=True)
+def _isolated_metrics_db(tmp_path, monkeypatch):
+    engine = create_engine(f"sqlite:///{(tmp_path / 'durable.db').as_posix()}")
+    Base.metadata.create_all(engine)
+    monkeypatch.setattr(session_mod, "_engine", engine)
+    monkeypatch.setattr(session_mod, "_SessionFactory", sessionmaker(bind=engine, expire_on_commit=False))
+    yield
+    engine.dispose()
 
 
 @pytest.fixture(autouse=True)
@@ -100,14 +112,26 @@ def _publish(
         )
         session.add(post)
         session.flush()
+        platform = session.get(Channel, channel_id).platform
+        post.tg_chat_id, post.tg_message_id = -100123, post.id
+        material = {
+            "telegram": f"tg:-100123:{post.id}",
+            "dzen": f"https://dzen.ru/a/{post.public_id}",
+            "vk": f"https://vk.com/wall-123_{post.id}",
+        }[platform]
+        session.add(CrosspostLog(post_public_id=post.public_id, platform=platform, status="posted",
+                                 url=f"https://t.me/c/123/{post.id}" if platform == "telegram" else material))
         if engagement is not None:
+            observed = datetime.now(UTC)
             session.add(
                 PostStat(
                     post_id=post.id,
                     reactions=engagement,
                     comments=0,
                     forwards=0,
-                    collected_at=datetime.now(UTC),
+                    collected_at=observed, platform=platform, material_key=material,
+                    collector={"telegram": "tg_mtproto_v1", "dzen": "dzen_studio_v1", "vk": "vk_wall_v1"}[platform],
+                    observed_day=observed.date().isoformat(),
                 )
             )
 

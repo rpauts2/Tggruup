@@ -369,7 +369,9 @@ def test_the_staleness_bound_is_one_number_shared_by_both_readers(journal) -> No
         == "still_in_flight"
     )
     assert (
-        api._reconcile_crosspost_outcome(older, "vk", "confirm_posted")["ok"] is True  # noqa: SLF001
+        api._reconcile_crosspost_outcome(  # noqa: SLF001
+            older, "vk", "confirm_posted", publication_url="https://vk.com/wall-1_17",
+        )["ok"] is True
     )
 
 
@@ -471,14 +473,18 @@ def test_a_row_the_journal_believes_was_delivered_is_not_reconcilable(journal, s
 @pytest.mark.parametrize("status", ["unknown", "permanent"])
 def test_an_ambiguous_or_refused_row_is_reconcilable(journal, status) -> None:
     public_id = journal(status, platform="vk")
-    assert api._reconcile_crosspost_outcome(public_id, "vk", "confirm_posted")["ok"] is True  # noqa: E501, SLF001
+    assert api._reconcile_crosspost_outcome(  # noqa: SLF001
+        public_id, "vk", "confirm_posted", publication_url="https://vk.com/wall-1_17",
+    )["ok"] is True
 
 
 def test_a_stale_publishing_row_is_reconcilable(journal) -> None:
     public_id = journal(
         crosspost_journal.JOURNAL_STATUS_PUBLISHING, platform="vk", age_minutes=STALE_MINUTES
     )
-    assert api._reconcile_crosspost_outcome(public_id, "vk", "confirm_posted")["ok"] is True  # noqa: E501, SLF001
+    assert api._reconcile_crosspost_outcome(  # noqa: SLF001
+        public_id, "vk", "confirm_posted", publication_url="https://vk.com/wall-1_17",
+    )["ok"] is True
 
 
 def test_an_exhausted_failure_is_reconcilable_and_a_live_one_is_not(journal) -> None:

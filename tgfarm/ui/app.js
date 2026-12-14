@@ -562,10 +562,12 @@
       return;
     }
     const totals = data.totals || {};
+    const count = (value) => Number.isInteger(value) && value >= 0 ? n(value) : "нет отчёта";
     if (meta) {
-      meta.textContent = `из ${Number(totals.published || 0)} опубликованных снимок имеют `
-        + `${Number(totals.measured_posts || 0)}, в них содержательное число — `
-        + `${Number(totals.measured_with_signal || 0)}`;
+      meta.textContent = `основных публикаций со снимком: ${count(totals.measured_published)} `
+        + `из ${count(totals.published)} · материалов со снимком по площадкам: `
+        + `${count(totals.measured_posts)}, со значимым числом — `
+        + `${count(totals.measured_with_signal)}`;
     }
     root.innerHTML = rows
       .slice()
@@ -592,7 +594,8 @@
         // it rides on `items()` and prints «нет отчёта», never a fabricated zero.
         const attributionLine = "публикаций с id/url: " + n(row.crosspost_with_remote)
           + " из " + n(row.crosspost_posted)
-          + " · снимок имеют " + n(row.measured_posts) + " из " + n(row.published)
+          + " · основных публикаций со снимком: " + count(row.measured_published)
+          + " из " + count(row.published)
           + " · id для запроса: " + items(row.askable_posts);
         // Whose gap it is: from the structured `collector_state` the server derives
         // from the registered job specs, falling back to `collector` alone —
@@ -610,10 +613,13 @@
         return '<div class="item"><div class="item-main"><div class="item-title">'
           + esc(row.platform) + "</div>"
           + '<div class="item-meta">опубликовано ' + Number(row.published || 0)
-          + " · со снимком " + Number(row.measured_posts || 0)
-          + " · со значимым числом " + Number(row.measured_with_signal || 0)
-          + " · строк метрик " + Number(row.stat_rows || 0) + "</div>"
+          + " · по площадкам: со снимком " + count(row.measured_posts)
+          + " · со значимым числом " + count(row.measured_with_signal)
+          + " · строк метрик " + count(row.stat_rows) + "</div>"
           + '<div class="item-meta">' + attributionLine + "</div>"
+          + '<div class="item-meta">доверенных материалов: ' + count(row.trusted_measured)
+          + " из " + count(row.published_materials)
+          + " · legacy UNKNOWN: " + count(row.legacy_inferred) + " строк</div>"
           + '<div class="item-meta">' + collectorLine
           + " · последний снимок " + esc(dt(row.last_snapshot_at)) + "</div>"
           + (row.reason ? '<div class="item-meta">' + esc(row.reason) + "</div>" : "")
@@ -6352,11 +6358,24 @@
     return payload;
   }
 
+  function reconcileError(error) {
+    const message = String(error && error.message ? error.message : error);
+    const labels = {
+      material_evidence_required: "Нужна ссылка на материал и сохранённые данные о публикации. Неизвестный результат сохранён.",
+      material_identity_conflict: "Ссылка не совпадает с сохранёнными данными публикации. Неизвестный результат сохранён.",
+      unsupported_material_proof: "Для этой площадки пока нет проверки связи ссылки с публикацией. Неизвестный результат сохранён.",
+    };
+    return labels[message] || message;
+  }
+
   window.tgfarmReconcileCrosspost = async (postId, platform, action) => {
     if (!postId || !platform) return;
     const body = { action };
     if (action === "confirm_posted") {
       if (!confirm("Подтверждаете, что пост уже появился на целевой площадке?")) return;
+      const publication_url = prompt("Ссылка на опубликованный материал (оставьте пустым, если она уже сохранена в журнале):", "");
+      if (publication_url === null) return;
+      body.publication_url = publication_url.trim() || null;
     } else if (action === "retry_after_check") {
       if (!confirm("Вы лично проверили целевую площадку и не нашли там этот пост?")) return;
       body.confirm_not_published = true;
@@ -6379,7 +6398,7 @@
       }
       refresh();
     } catch (e) {
-      toast("Не удалось сверить кросспост: " + (e && e.message ? e.message : e), "err");
+      toast("Не удалось сверить кросспост: " + reconcileError(e), "err");
     }
   };
 
@@ -6388,6 +6407,9 @@
     const body = { action };
     if (action === "confirm_published") {
       if (!confirm("Подтверждаете, что пост уже появился на площадке?")) return;
+      const publication_url = prompt("Ссылка на опубликованный материал (оставьте пустым, если она уже сохранена в журнале):", "");
+      if (publication_url === null) return;
+      body.publication_url = publication_url.trim() || null;
     } else if (action === "retry_after_check") {
       if (!confirm("Вы лично проверили площадку и не нашли этот пост? Только тогда безопаснее повторять.")) return;
       body.confirm_not_published = true;
@@ -6400,7 +6422,7 @@
       closeDrawer();
       refresh();
     } catch (e) {
-      toast("Не удалось сверить публикацию: " + (e && e.message ? e.message : e), "err");
+      toast("Не удалось сверить публикацию: " + reconcileError(e), "err");
     }
   };
 
@@ -6816,7 +6838,11 @@
     try {
       if (action === "confirm_published") {
         if (!confirm("Подтверждаете, что этот пост уже появился на целевой площадке?")) return;
-        await post("/api/posts/" + encodeURIComponent(publicId) + "/reconcile", { action: "confirm_published" });
+        const publication_url = prompt("Ссылка на опубликованный материал (оставьте пустым, если она уже сохранена в журнале):", "");
+        if (publication_url === null) return;
+        await post("/api/posts/" + encodeURIComponent(publicId) + "/reconcile", {
+          action: "confirm_published", publication_url: publication_url.trim() || null,
+        });
       } else if (action === "retry_after_check") {
         if (!confirm("Вы лично проверили целевую площадку и убедились, что этого поста там нет? Только после этой проверки разрешён повтор.")) return;
         await post("/api/posts/" + encodeURIComponent(publicId) + "/reconcile", {
@@ -6842,7 +6868,7 @@
       await loadReviewBoard(true);
       refresh();
     } catch (error) {
-      toast("Действие не выполнено: " + (error?.message || error), "err");
+      toast("Действие не выполнено: " + reconcileError(error), "err");
     }
   }
 

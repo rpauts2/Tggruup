@@ -226,7 +226,7 @@ def portfolio_report(days: int = 30, min_age_hours: int = DEFAULT_MIN_AGE_HOURS)
     from tgfarm.s8_analytics import recent_metrics
 
     window = max(1, min(90, int(days)))
-    metrics = recent_metrics(window)
+    metrics = recent_metrics(window, trusted_only=True)
     formats: dict[str, str] = {}
     titles: dict[str, str] = {}
     public_ids = [metric.post_public_id for metric in metrics if getattr(metric, "post_public_id", None)]

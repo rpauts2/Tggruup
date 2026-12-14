@@ -44,8 +44,9 @@ from typing import Any
 from sqlalchemy import func, select
 
 from tgfarm.core.logging import get_logger
-from tgfarm.db.models import Channel, CrosspostLog, Post, PostStat
+from tgfarm.db.models import Channel, CrosspostLog, Post
 from tgfarm.db.session import session_scope
+from tgfarm.s8_analytics.measurement_provenance import PROVENANCE_VERSION
 
 log = get_logger(__name__)
 
@@ -315,14 +316,22 @@ def format_performance(
     platform: str | None = None,
     now: datetime | None = None,
     stale_after_days: int | None = None,
+    trusted_only: bool = False,
 ) -> dict[str, Any]:
     """Published posts and measured engagement per post format inside the window.
 
     ``platform`` restricts the report to channels of that platform; without it the
     report mixes every destination and must not drive a per-platform choice.
 
-    ``measured`` counts every post that ever got a snapshot, exactly as before,
-    because that is what the panel and the sample threshold have always read. The
+    ``trusted_only`` restricts snapshots to verified primary material bindings.
+    The default retains all-NULL legacy compatibility readouts, labelled UNKNOWN
+    beside their counters; partial, foreign and invalid identities never become
+    fallback primary counters. Both paths select an entire latest snapshot.
+    ``trusted_measured`` counts bound primary posts. ``legacy_measured`` names
+    posts with only an available unknown fallback, even in a trusted-only report;
+    it is diagnostic coverage, not part of that report's measured denominator.
+
+    The
     parallel ``measurement`` block splits the same posts by *when* they were
     snapshotted: ``fresh`` is evidence a collector produced within
     ``stale_after_days`` (default: the settings knob), ``stale`` is a measurement
@@ -369,6 +378,8 @@ def format_performance(
                 Post.published_at,
                 Post.public_id,
                 Post.tg_message_id,
+                Post.tg_chat_id,
+                Post.channel_id,
                 Channel.platform,
             )
             .outerjoin(Channel, Channel.id == Post.channel_id)
@@ -422,32 +433,15 @@ def format_performance(
                 "stale_after_days": stale_after,
             }
         buckets = _publication_buckets(session, posts)
-        post_ids = [row.id for row in posts]
+        from tgfarm.s8_analytics import post_metric_cohorts
+
+        cohorts = post_metric_cohorts(session, posts)
         stats: dict[int, tuple[int, int, int, datetime | None]] = {}
-        # Grouped reads instead of a query per post: the table can hold tens of
-        # thousands of snapshots and this runs inside the analytics stage. Chunked
-        # because an `IN` list binds one variable per id and SQLite refuses the
-        # statement past its variable limit — measured at 40 015 published posts,
-        # where the read died and S12 quietly stopped learning formats.
-        for start in range(0, len(post_ids), _IN_CHUNK):
-            chunk = post_ids[start : start + _IN_CHUNK]
-            for post_id, reactions, comments, forwards, latest in session.execute(
-                select(
-                    PostStat.post_id,
-                    func.max(PostStat.reactions),
-                    func.max(PostStat.comments),
-                    func.max(PostStat.forwards),
-                    func.max(PostStat.collected_at),
-                )
-                .where(PostStat.post_id.in_(chunk))
-                .group_by(PostStat.post_id)
-            ).all():
-                stats[int(post_id)] = (
-                    int(reactions or 0),
-                    int(comments or 0),
-                    int(forwards or 0),
-                    _aware(latest),
-                )
+        for post_id, cohort in cohorts.items():
+            stat = cohort.trusted if trusted_only else cohort.display
+            if stat is not None:
+                stats[post_id] = (int(stat.reactions or 0), int(stat.comments or 0),
+                                  int(stat.forwards or 0), _aware(stat.collected_at))
 
     for row in posts:
         fmt = str(row.post_format or "news")
@@ -463,9 +457,14 @@ def format_performance(
                 "published_evidenced": 0, "published_unevidenced": 0, "published_unrulled": 0,
                 "measured_unevidenced": 0, "measured_unrulled": 0, "sample_engagement_sum": 0.0,
                 "fresh_unevidenced": 0, "fresh_sample_engagement_sum": 0.0,
+                "trusted_measured": 0, "legacy_measured": 0, "invalid_snapshots": 0,
             },
         )
         item["published"] += 1
+        cohort = cohorts[int(row.id)]
+        item["trusted_measured"] += int(cohort.trusted is not None)
+        item["legacy_measured"] += int(cohort.trusted is None and cohort.legacy is not None)
+        item["invalid_snapshots"] += cohort.invalid_count
         bucket = buckets.get(int(row.id), UNRULLED)
         if bucket == EVIDENCED:
             item["published_evidenced"] += 1
@@ -519,6 +518,13 @@ def format_performance(
             "avg_engagement": average,
             "reliable": measured >= MIN_SAMPLE,
             "n": measured,
+            "trusted_measured": int(item["trusted_measured"]),
+            "legacy_measured": int(item["legacy_measured"]),
+            "invalid_snapshots": int(item["invalid_snapshots"]),
+            "provenance": (
+                PROVENANCE_VERSION if measured and item["trusted_measured"] == measured
+                else "UNKNOWN"
+            ),
         }
     ordered = dict(
         sorted(
@@ -653,7 +659,8 @@ def planner_history(
     nothing is disproved, so the numbers are what they have always been and
     `unrulled_published` says how much of that rests on the missing rule.
     """
-    report = format_performance(days, platform=platform, now=now, stale_after_days=stale_after_days)
+    report = format_performance(days, platform=platform, now=now,
+                                stale_after_days=stale_after_days, trusted_only=True)
     history: dict[str, dict[str, Any]] = {}
     for fmt, item in report["formats"].items():
         evidence = report["measurement"].get(fmt) or {}
@@ -679,6 +686,7 @@ def planner_history(
             "unrulled_published": int(proven.get("published_unrulled") or 0),
             "sample_size": sample,
             "publication_evidence": str(proven.get("evidence_status") or EVIDENCE_NEVER),
+            "provenance": item["provenance"],
         }
     return history
 

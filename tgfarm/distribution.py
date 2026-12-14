@@ -34,7 +34,7 @@ from tgfarm.crosspost_journal import (
     JournalStatusClass,
     journal_row_decision,
 )
-from tgfarm.db.models import Channel, CrosspostLog, Media, Post, PostStat
+from tgfarm.db.models import Channel, CrosspostLog, Media, Post
 from tgfarm.db.session import session_scope
 from tgfarm.editorial_plan import (
     PROVENANCE_COLUMNS_MISSING,
@@ -923,18 +923,15 @@ def build_distribution_plan(
         candidates = published_candidates(session, cutoff)
         candidate_ids = [post.id for post, _channel in candidates]
         media_by_post: dict[int, list[Any]] = {}
-        stats_by_post: dict[int, Any] = {}
+        from tgfarm.s8_analytics import post_metric_cohorts
+
+        cohorts = post_metric_cohorts(session, [post for post, _channel in candidates])
+        stats_by_post = {post_id: cohort.trusted for post_id, cohort in cohorts.items()}
         if candidate_ids:
             for media in session.execute(
                 select(Media).where(Media.post_id.in_(candidate_ids))
             ).scalars().all():
                 media_by_post.setdefault(media.post_id, []).append(media)
-            for stat in session.execute(
-                select(PostStat)
-                .where(PostStat.post_id.in_(candidate_ids))
-                .order_by(PostStat.collected_at.desc())
-            ).scalars().all():
-                stats_by_post.setdefault(stat.post_id, stat)
         logs = session.execute(
             select(CrosspostLog)
             .where(CrosspostLog.created_at >= logs_cutoff)

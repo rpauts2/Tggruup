@@ -22,7 +22,7 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 
 from tgfarm.core.logging import get_logger
 from tgfarm.db.models import Channel, Post, PostStat
@@ -445,11 +445,13 @@ async def _bot_id(token: str) -> int:
 async def collect_post_stats(limit: int = 500) -> dict:
     """Pull live statistics for published posts and store them as a daily snapshot.
 
+    Only a Telegram channel's posts are eligible, even if another platform has
+    leftover Telegram identifiers. Filter that platform before the batch limit.
     A post is only askable when the farm can name it on Telegram: a message id
-    *and* the chat it lives in. `sync_channels` fills the chat id on the channel,
-    the publisher fills it on the post, and either is enough — reading only the
-    channel used to make every post published before the first sync unmeasurable,
-    which is how the learning loop stayed hungry even after the collector worked.
+    *and* the chat it lives in. The publisher's persisted Post receipt is required
+    for trusted provenance. A channel chat id can still support a compatibility
+    read, but its snapshot stays UNKNOWN because current channel settings do not
+    prove where an older post was published.
 
     "Enough" means a real id, not any stored number: `real_tg_chat_id` rejects
     the `0`/`-1` placeholders the old queue builder wrote, so the collector never
@@ -461,24 +463,39 @@ async def collect_post_stats(limit: int = 500) -> dict:
         rows = list(
             session.execute(
                 select(Post)
-                .where(Post.status == "published", Post.tg_message_id.isnot(None))
+                .join(Channel, Channel.id == Post.channel_id)
+                .where(
+                    Channel.platform == "telegram",
+                    Post.status == "published",
+                    Post.tg_message_id.isnot(None),
+                )
                 .order_by(Post.published_at.desc())
                 .limit(limit)
             ).scalars().all()
         )
         pairs: list[tuple[int, int]] = []
-        chat_of: dict[int, int] = {}
+        receipts: dict[int, tuple[int, int, str, str, object, object]] = {}
         unknown_chat = 0
         for row in rows:
             channel = session.get(Channel, row.channel_id)
-            chat_id = real_tg_chat_id(getattr(channel, "tg_chat_id", None)) or real_tg_chat_id(
-                row.tg_chat_id
+            # A known publication receipt is historical evidence. Mutable
+            # channel settings may only support the legacy UNKNOWN path.
+            receipt_chat_id = real_tg_chat_id(row.tg_chat_id)
+            chat_id = receipt_chat_id or real_tg_chat_id(
+                getattr(channel, "tg_chat_id", None)
             )
             if not chat_id:
                 unknown_chat += 1
                 continue
             pairs.append((chat_id, row.tg_message_id))
-            chat_of[row.id] = chat_id
+            receipts[row.id] = (
+                chat_id,
+                row.tg_message_id,
+                row.public_id,
+                row.channel_id,
+                row.tg_chat_id,
+                getattr(channel, "tg_chat_id", None),
+            )
 
     if not pairs:
         if rows:
@@ -535,20 +552,91 @@ async def collect_post_stats(limit: int = 500) -> dict:
     now = datetime.now(UTC)
     today = now.date().isoformat()
     written = 0
+    conflicts = 0
+    pair_owners: dict[tuple[int, int], set[int]] = {}
+    for owner_id, (
+        chat_id, message_id, _public, _channel, _post_chat, _channel_chat,
+    ) in receipts.items():
+        pair_owners.setdefault((chat_id, message_id), set()).add(owner_id)
     with session_scope() as session:
-        for row_id, chat_id in chat_of.items():
-            key = (chat_id, session.get(Post, row_id).tg_message_id or 0)
+        for row_id, (
+            chat_id, message_id, public_id, channel_id, post_chat, channel_chat,
+        ) in receipts.items():
+            key = (chat_id, message_id)
             data = stats.get(key)
             if data is None:
                 continue
-            existing = session.execute(
-                select(PostStat).where(
-                    PostStat.post_id == row_id,
-                    func.date(PostStat.collected_at) == today,
+            if len(pair_owners.get(key, ())) > 1:
+                conflicts += 1
+                continue
+
+            # Revalidate the saved receipt after the network await. The fetch
+            # can take long enough for a post to be redirected or its receipt
+            # to be repaired; never combine old and new generations.
+            post = session.get(Post, row_id)
+            channel = session.get(Channel, channel_id)
+            if (
+                post is None
+                or channel is None
+                or post.public_id != public_id
+                or post.channel_id != channel_id
+                or post.status != "published"
+                or post.tg_message_id != message_id
+                or post.tg_chat_id != post_chat
+                or channel.platform != "telegram"
+                or (
+                    real_tg_chat_id(post_chat) is None
+                    and channel.tg_chat_id != channel_chat
                 )
-            ).scalar_one_or_none()
+            ):
+                conflicts += 1
+                continue
+
+            if real_tg_chat_id(post_chat) is None:
+                # Legacy channel-only lookup is deliberately not promoted to
+                # trusted origin. Append a NULL-identity snapshot; never update
+                # a legacy row or stamp mutable channel settings onto the Post.
+                session.add(PostStat(
+                    post_id=row_id,
+                    collected_at=now,
+                    views=data["views"],
+                    reactions=data["reactions"],
+                    forwards=data["forwards"],
+                    comments=0,
+                ))
+                written += 1
+                continue
+
+            material_key = f"tg:{chat_id}:{message_id}"
+            # Ownership is global, not restricted to this day or post_id. A
+            # conflicting historical row cannot be reassigned by a collector.
+            owners = list(session.execute(
+                select(PostStat.post_id).where(
+                    PostStat.platform == "telegram",
+                    PostStat.material_key == material_key,
+                ).distinct()
+            ).scalars())
+            if any(owner != row_id for owner in owners):
+                conflicts += 1
+                continue
+
+            existing_rows = list(session.execute(
+                select(PostStat).where(
+                    PostStat.platform == "telegram",
+                    PostStat.material_key == material_key,
+                    PostStat.collector == "tg_mtproto_v1",
+                    PostStat.observed_day == today,
+                ).order_by(PostStat.collected_at.desc(), PostStat.id.desc())
+            ).scalars())
+            existing = next((item for item in existing_rows if item.post_id == row_id), None)
             if existing is None:
-                existing = PostStat(post_id=row_id)
+                existing = PostStat(
+                    post_id=row_id,
+                    platform="telegram",
+                    collector="tg_mtproto_v1",
+                    material_key=material_key,
+                    observed_day=today,
+                )
                 session.add(existing)
             existing.collected_at = now
             existing.views = data["views"]
@@ -557,6 +645,14 @@ async def collect_post_stats(limit: int = 500) -> dict:
             existing.comments = 0
             written += 1
 
+    if conflicts:
+        coverage["identity_conflicts"] = conflicts
+        coverage["ok"] = False
+        coverage["coverage"] = "partial"
+        coverage["reason"] = (
+            f"{conflicts} of {len(pairs)} visible posts changed identity "
+            "or had conflicting ownership"
+        )
     log.info("collected live stats for %d posts (%d/%d visible)", written, visible, len(pairs))
     return {
         **coverage,

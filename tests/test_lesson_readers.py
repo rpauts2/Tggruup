@@ -463,7 +463,9 @@ def test_the_learning_cycle_writes_no_unread_kind(monkeypatch):
 
     channel_id = _seed_channel()
     perf = {
-        angle: {"n": 8, "er": 0.04, "ctr": 0.1, "quality": 0.5 + index / 10}
+        angle: {"n": 8, "er": 0.04, "ctr": 0.1, "quality": 0.5 + index / 10,
+                "provenance": {"version": "metric-provenance-v1",
+                               "cohort": "trusted_primary", "materials": 8}}
         for index, angle in enumerate(
             ("news", "analysis", "checklist", "why_it_matters", "history")
         )

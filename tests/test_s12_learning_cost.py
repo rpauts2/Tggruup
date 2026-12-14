@@ -24,9 +24,11 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import delete, select
+from sqlalchemy import create_engine, delete, select
+from sqlalchemy.orm import sessionmaker
 
-from tgfarm.db.models import Channel, LearningMemory, Post, PostStat
+from tgfarm.db import session as session_mod
+from tgfarm.db.models import Base, Channel, CrosspostLog, LearningMemory, Post, PostStat
 from tgfarm.db.session import session_scope
 from tgfarm.s12_learning import FORMAT_WINDOW_DAYS, learn_format_lessons, lessons
 
@@ -36,7 +38,21 @@ _seeded_keys: list[str] = []
 
 
 @pytest.fixture(autouse=True)
-def _clean_seeded_rows():
+def _isolated_learning_tables(tmp_path, monkeypatch):
+    """A real platform report must not include formats left by neighboring tests."""
+    engine = create_engine(f"sqlite:///{(tmp_path / 'learning_cost.db').as_posix()}")
+    session_mod._configure_sqlite(engine)
+    Base.metadata.create_all(engine)
+    monkeypatch.setattr(session_mod, "_engine", engine)
+    monkeypatch.setattr(session_mod, "_SessionFactory", sessionmaker(bind=engine, expire_on_commit=False))
+    try:
+        yield
+    finally:
+        engine.dispose()
+
+
+@pytest.fixture(autouse=True)
+def _clean_seeded_rows(_isolated_learning_tables):
     yield
     with session_scope() as session:
         # Every lesson this module writes belongs to a channel it created, so the
@@ -52,6 +68,8 @@ def _clean_seeded_rows():
         )
         if post_ids:
             session.execute(delete(PostStat).where(PostStat.post_id.in_(post_ids)))
+            public_ids = select(Post.public_id).where(Post.id.in_(post_ids))
+            session.execute(delete(CrosspostLog).where(CrosspostLog.post_public_id.in_(public_ids)))
             session.execute(delete(Post).where(Post.id.in_(post_ids)))
         session.execute(delete(Channel).where(Channel.id.in_(_seeded_channels)))
     _seeded_channels.clear()
@@ -83,14 +101,26 @@ def _publish(channel_id: str, fmt: str, *, engagement: int | None = 5) -> None:
         )
         session.add(post)
         session.flush()
+        platform = session.get(Channel, channel_id).platform
+        if platform == "telegram":
+            post.tg_chat_id = -100123987456
+            post.tg_message_id = post.id
+            session.add(CrosspostLog(post_public_id=post.public_id, platform=platform,
+                                    status="posted", url=f"https://t.me/CostChannel/{post.id}"))
         if engagement is not None:
+            observed = datetime.now(UTC)
+            identity = ({"platform": platform, "collector": "tg_mtproto_v1",
+                         "material_key": f"tg:{post.tg_chat_id}:{post.tg_message_id}",
+                         "observed_day": observed.date().isoformat()}
+                        if platform == "telegram" else {})
             session.add(
                 PostStat(
                     post_id=post.id,
                     reactions=engagement,
                     comments=0,
                     forwards=0,
-                    collected_at=datetime.now(UTC),
+                    collected_at=observed,
+                    **identity,
                 )
             )
 
@@ -132,7 +162,7 @@ def test_a_channel_pays_one_platform_read_however_many_formats_it_has(call_count
     This is the whole cost model the measurement found — 1 call and one write per
     learned format — and the reason the step is 5 ms rather than 5 ms × formats.
     """
-    platform = _platform("telegram")
+    platform = "telegram"
     channel_id = _channel(platform)
     for fmt in ("news", "article", "flash", "digest"):
         for _ in range(3):

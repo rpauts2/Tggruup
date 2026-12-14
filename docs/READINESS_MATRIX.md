@@ -51,6 +51,58 @@ Scheduler-reachable** ниже переподтверждены на текущ�
 
 ## Колонки и теги
 
+Офлайн-дополнение 2026-12-13, P53 readers: **CODE_VERIFIED** — общий
+whole-snapshot selector отделяет доверенный primary material от legacy UNKNOWN
+и проверяет глобальных владельцев. Его потребители — S8/formats/portfolio,
+API detail/list/preview/trace/dashboard, distribution; S12/S3/S4/S7 проверяют
+версию и размер доверенной выборки у metric-derived lessons. Старые значения
+ChannelStat в API сохраняют UNKNOWN. Дневной producer очищает устаревшие
+ERR/ER при отсутствии доверенных измерений. Первый P53 full RED был
+5104 passed/36 failed/33 skipped/4 xfailed/2 warnings за 995.64s из-за
+fixture provenance/isolation. После исправлений зафиксирован **TEST_VERIFIED**
+full GREEN: **5140 passed, 0 failed, 33 skipped, 4 xfailed, 2 warnings за
+678.13s**, native exit0. Focused B/C/E ordered slice430passed/0failed/1warning/
+132.97s; D API/UI145passed/0failed/1warning/26.02s. Известные тестовые
+identities не являются OBSERVED или CI_VERIFIED. Writers F/G пока выключены;
+исторические NULL не восстановлены. Live behavior and global scan cost UNKNOWN.
+Стоимость глобальных scans на production и live learning остаются UNKNOWN;
+исторические Live-observed колонки ниже не менялись.
+
+P53 verification update, 2026-12-13: the first full reader acceptance was RED
+(5104 passed, 36 failed, 33 skipped, 4 xfailed, 2 warnings/995.64 s). Root traced
+all failures to test fixtures and isolation; no live evidence was inferred.
+After test-only repairs, the ordered B/C/E slice is **430 passed, 0 failed,
+1 warning/132.97 s** and the D API/UI slice is **145 passed, 0 failed,
+1 warning/26.02 s**. The fresh full suite has not run yet, so combined P53 status
+remains UNKNOWN. This does not alter the historical Live-observed column.
+
+Офлайн-дополнение 2026-12-13, P50-G: `tools/measure_source_text.py`
+поддерживает датированные snapshots и сравнение одной доказуемой когорты по
+`source_id`/`external_id`; новые и исчезнувшие строки считаются отдельно.
+Тексты, URL и идентификаторы источников в отчёт не выводятся. SQLite открывается
+через URI `mode=ro`; снимок читает строки и причины отказов в одной транзакции.
+Это **TEST_VERIFIED** на временных базах: `tests/test_measure_source_text.py`
+вместе с `tests/test_s1_enrichment_is_wired.py` — **43 passed, 0 failed,
+1.82 с** (независимый прогон координатора). Строка S1 Live-observed ниже
+сохраняет прежний замер; реальные новые before/after данные — **UNKNOWN**.
+
+Подготовка отчётов оператором (здесь не выполнялась):
+
+```powershell
+.venv/Scripts/python.exe tools/measure_source_text.py --db '<копия-до.db>' --snapshot --dataset-id '<одна-линия-данных>' --as-of '<время-снимка-с-часовым-поясом>' --output before.json
+.venv/Scripts/python.exe tools/measure_source_text.py --db '<копия-после.db>' --snapshot --dataset-id '<одна-линия-данных>' --as-of '<время-снимка-с-часовым-поясом>' --output after.json
+.venv/Scripts/python.exe tools/measure_source_text.py --before before.json --after after.json --output comparison.json
+```
+
+Порог thin — объявленный `source_enrich_min_chars` (200 по умолчанию);
+если конфигурация отличается, одинаковый `--min-chars` задаётся обоим снимкам.
+Usable (не менее 300 символов либо выбранного более высокого порога) — только
+диагностика длины. Изменение длины не доказывает качество статьи или причинный
+эффект enrichment. Fetch/redirect/paywall outcomes в схеме не сохраняются и
+остаются **UNKNOWN**; гистограмма отказов относится ко всем текущим rejected
+постам, без приписывания конкретной попытке enrichment. Несовместимые снимки
+не дают дельт, неизвестная идентичность когорты не превращается в ноль.
+
 | Колонка | Вопрос |
 |---|---|
 | Implemented | есть ли код этапа в дереве |
@@ -278,3 +330,12 @@ A6. Машинная проверка языка этого файла (репо
 python -c "import io,re,sys; t=io.open('docs/READINESS_MATRIX.md',encoding='utf-8').read(); sys.stdout.write(str(len(re.findall(r'[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7ff]', t))))"
 # ожидается 0
 ```
+P53 final full verification update, 2026-12-13: the frozen full reader suite is
+**TEST_VERIFIED**, 5140 passed, 0 failed, 33 skipped, 4 xfailed, 2 warnings in
+678.13s (native exit0, wrapper wall682.27s). Durable log/exit marker are kept
+under %TEMP%/tgfarm-acceptance-20261213. P53-B/C/D/E have coordinator integration
+acceptance. The P53-F Telegram writer is in local TDD implementation; no live
+collection, production write or account result was observed. P53-G is BACKLOG
+behind F. The live-observed columns remain unchanged; global ownership scan cost,
+production metric origins and live learning quality are still UNKNOWN.
+

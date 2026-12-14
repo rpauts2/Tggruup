@@ -5,6 +5,8 @@ import uuid
 from dataclasses import replace
 from datetime import UTC, datetime
 
+import pytest
+
 from sqlalchemy import delete, select
 
 from tgfarm.db.models import Channel, ChannelStat, CrosspostLog, Post, PostStat
@@ -121,6 +123,7 @@ def test_record_publication_metrics_matches_crosspost_and_skips_unchanged():
             assert (stat.reactions, stat.comments, stat.forwards) == (7, 2, 1)
     finally:
         with session_scope() as session:
+            session.execute(delete(CrosspostLog).where(CrosspostLog.post_public_id == public_id))
             post = session.execute(
                 select(Post).where(Post.public_id == public_id)
             ).scalar_one_or_none()
@@ -191,12 +194,16 @@ def test_headline_index_only_includes_url_verified_dzen_posts():
 
 def test_angle_performance_uses_ctr_and_read_through():
     ids = [f"ap-{_uid()}", f"ap-{_uid()}"]
+    channel_id = f"dzen-angle-{_uid()}"
+    observed = datetime.now(UTC)
     with session_scope() as session:
+        session.add(Channel(id=channel_id, title="Dzen angle evidence", platform="dzen"))
+        session.flush()
         session.add_all(
             [
                 Post(
                     public_id=ids[0],
-                    channel_id="zen_misc_ru",
+                    channel_id=channel_id,
                     angle="comparison",
                     hook="A",
                     body="A",
@@ -205,7 +212,7 @@ def test_angle_performance_uses_ctr_and_read_through():
                 ),
                 Post(
                     public_id=ids[1],
-                    channel_id="zen_misc_ru",
+                    channel_id=channel_id,
                     angle="checklist",
                     hook="B",
                     body="B",
@@ -217,10 +224,16 @@ def test_angle_performance_uses_ctr_and_read_through():
         session.flush()
         posts = session.execute(select(Post).where(Post.public_id.in_(ids))).scalars().all()
         by_hook = {p.hook: p for p in posts}
+        for post in posts:
+            session.add(CrosspostLog(post_public_id=post.public_id, platform="dzen",
+                                     status="posted", url=f"https://dzen.ru/a/{post.public_id}"))
         session.add_all(
             [
                 PostStat(
                     post_id=by_hook["A"].id,
+                    platform="dzen", material_key=f"https://dzen.ru/a/{ids[0]}",
+                    collector="dzen_studio_v1", observed_day=observed.date().isoformat(),
+                    collected_at=observed,
                     impressions=1000,
                     opens=200,
                     views=150,
@@ -228,6 +241,9 @@ def test_angle_performance_uses_ctr_and_read_through():
                 ),
                 PostStat(
                     post_id=by_hook["B"].id,
+                    platform="dzen", material_key=f"https://dzen.ru/a/{ids[1]}",
+                    collector="dzen_studio_v1", observed_day=observed.date().isoformat(),
+                    collected_at=observed,
                     impressions=1000,
                     opens=50,
                     views=10,
@@ -236,15 +252,17 @@ def test_angle_performance_uses_ctr_and_read_through():
             ]
         )
     try:
-        performance = angle_performance(14, "zen_misc_ru")
+        performance = angle_performance(14, channel_id)
         assert performance["comparison"]["quality"] > performance["checklist"]["quality"]
         assert performance["comparison"]["ctr"] > performance["checklist"]["ctr"]
     finally:
         with session_scope() as session:
+            session.execute(delete(CrosspostLog).where(CrosspostLog.post_public_id.in_(ids)))
             posts = session.execute(select(Post).where(Post.public_id.in_(ids))).scalars().all()
             for post in posts:
                 session.execute(delete(PostStat).where(PostStat.post_id == post.id))
                 session.execute(delete(Post).where(Post.id == post.id))
+            session.execute(delete(Channel).where(Channel.id == channel_id))
 
 
 def test_angle_sampling_is_nudged_by_measured_quality(cfg):
@@ -253,9 +271,19 @@ def test_angle_sampling_is_nudged_by_measured_quality(cfg):
         angle_weights={"comparison": 1.0, "checklist": 1.0},
     )
     performance = {
-        "comparison": {"n": 5, "quality": 0.05},
-        "checklist": {"n": 5, "quality": 0.01},
+        angle: {"n": 5, "quality": quality,
+                "provenance": {"version": "metric-provenance-v1",
+                               "cohort": "trusted_primary", "materials": 5}}
+        for angle, quality in (("comparison", 0.05), ("checklist", 0.01))
     }
+    class WeightProbe:
+        def choices(self, options, *, weights, k):
+            assert options == ["comparison", "checklist"]
+            assert weights == pytest.approx([1.25, 11 / 12])
+            assert k == 1
+            return [options[0]]
+
+    assert _sample_angle(persona, WeightProbe(), performance) == "comparison"
     rng = random.Random(7)
     samples = [_sample_angle(persona, rng, performance) for _ in range(400)]
     assert samples.count("comparison") > samples.count("checklist")

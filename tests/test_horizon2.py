@@ -52,31 +52,66 @@ def test_hook_style_classification():
     assert classify_hook_style("Учёные представили квадрокоптер") == "fact"
 
 
-def test_hook_style_performance_and_learning(db):
-    from tgfarm.db.models import Post, PostStat
+@pytest.fixture
+def hook_database(tmp_path, monkeypatch):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from tgfarm.db import session as session_mod
+    from tgfarm.db.models import Base, Channel
+    from tgfarm.db.session import session_scope
+
+    engine = create_engine(f"sqlite:///{(tmp_path / 'hook_styles.db').as_posix()}")
+    Base.metadata.create_all(engine)
+    monkeypatch.setattr(session_mod, "_engine", engine)
+    monkeypatch.setattr(session_mod, "_SessionFactory", sessionmaker(bind=engine, expire_on_commit=False))
+    try:
+        with session_scope() as session:
+            session.add(Channel(id="zen_misc_ru", title="Hook styles", platform="dzen"))
+        with session_scope() as session:
+            yield session
+    finally:
+        engine.dispose()
+
+
+def test_hook_style_performance_and_learning(hook_database):
+    from tgfarm.db.models import CrosspostLog, Post, PostStat
     from tgfarm.s8_analytics import hook_style_performance
     from tgfarm.s12_learning import _upsert, best_hook_style_weights
 
+    db = hook_database
+    observed = datetime.now(UTC)
+    material = "https://dzen.ru/a/HorizonHook123"
     post = Post(
         public_id="hs-1",
         channel_id="zen_misc_ru",
         hook="Дрон за 0,3 секунды",
         body="Тело",
         status="published",
-        published_at=datetime.now(UTC),
+        published_at=observed,
         hook_style="stat",
     )
     db.add(post)
     db.flush()
+    db.add(CrosspostLog(post_public_id=post.public_id, platform="dzen",
+                        status="posted", url=material))
     db.add(PostStat(post_id=post.id, views=120, reactions=3, comments=1, forwards=2,
-                    impressions=200, opens=80, collected_at=datetime.now(UTC)))
+                    impressions=200, opens=80, collected_at=observed, platform="dzen",
+                    collector="dzen_studio_v1", material_key=material,
+                    observed_day=observed.date().isoformat()))
     db.commit()
 
     perf = hook_style_performance(14)
     assert perf.get("stat", {}).get("n", 0) >= 1
+    assert perf["stat"]["provenance"] == {
+        "version": "metric-provenance-v1", "cohort": "trusted_primary", "materials": 1,
+    }
 
     _upsert("zen_misc_ru", "strategy", "hook_style_weights",
-            {"fact": 0.5, "stat": 0.3, "question": 0.2}, 0.8, 5, 0.5, "test")
+            {"weights": {"fact": 0.5, "stat": 0.3, "question": 0.2},
+             "_metric_provenance": {"version": "metric-provenance-v1",
+                                    "cohort": "trusted_primary", "materials": 5}},
+            0.8, 5, 0.5, "test")
     weights = best_hook_style_weights("zen_misc_ru")
     assert weights and abs(sum(weights.values()) - 1.0) < 0.01
 
