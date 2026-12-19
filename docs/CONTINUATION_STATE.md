@@ -355,3 +355,17 @@ CI: run #43489547500 на `a7e6de8` — **GREEN** (Linux test + Windows, 4301 pa
   was performed. Remaining unknowns are live collection, concurrent mutation,
   native GUI, CI of this dirty tree and remote publication. Next: final diff
   review, one local commit, then wait for an explicit push request.
+
+## Checkpoint 2026-12-19 - CI GREEN after integration
+
+- Commits c138362, 1a80210, 0c3e4b9 and 6d20efc are pushed to github/main.
+- CI run 50496766728 for 6d20efc is GREEN: Linux test success and Windows
+  success. Windows passed full pytest, offline smoke, PyInstaller build,
+  executable verification, bundled build identity verification and artifact
+  upload.
+- The earlier CI run on 0c3e4b9 failed only at the stale platform increment
+  preflight; 6d20efc refreshed its synthetic metric provenance fixture. No
+  product test failure remained after that repair.
+- Live collection, production DB writes, concurrent mutation stress, native GUI
+  behavior and remote publication remain UNKNOWN. Queue remains 97 tasks / 0
+  problems; no production or live operation was performed.
