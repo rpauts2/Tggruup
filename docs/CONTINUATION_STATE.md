@@ -418,3 +418,16 @@ CI: run #43489547500 на `a7e6de8` — **GREEN** (Linux test + Windows, 4301 pa
 - Queue is now 101 tasks; P54-E is the next read-only reliability audit for
   HTTP-200 busy envelopes in image generation. No production DB, live call,
   publication, restart, CI or push was performed.
+## Checkpoint 2026-12-19 - P54-E image envelope acceptance GREEN
+
+- P54-E is integrated offline. OpenAI-compatible and Cloudflare image providers
+  classify HTTP-200 busy/error envelopes before persistence, retry busy up to
+  three attempts with a 20 second cap, honor header Retry-After before body
+  retry_after_s, and fail closed on malformed/non-object 200 payloads.
+- TDD evidence: RED 7 passed / 5 failed / 7.29s; focused GREEN 26 passed /
+  0 failed / 11.10s; broader image/provider slice 35 passed / 0 failed /
+  19.21s.
+- Final frozen full suite: 5198 passed / 0 failed / 33 skipped / 4 xfailed /
+  2 warnings in 514.25s; native exit 0. Live image providers remain UNKNOWN.
+- Queue remains 101 tasks, now with P54-D and P54-E integrated. No production
+  DB, live call, publication, restart, CI or push was performed.

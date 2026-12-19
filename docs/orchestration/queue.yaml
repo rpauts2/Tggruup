@@ -4389,3 +4389,37 @@ tasks:
       - 'CODE_VERIFIED: LLMClient._obtain catches ProviderBusy in the rate-limit path, excludes it from breaker failures, and retries the Ollama call with the selected delay.'
       - 'UNKNOWN: live Ollama behavior and remote provider availability; package remains offline-only.'
     next_action: 'P54-D integrated. Next unblocked reliability audit is P54-E for HTTP-200 busy envelopes in image generation; live rollout and push remain owner-gated.'
+  - id: P54-E
+    title: Retry busy HTTP-200 image envelopes
+    description: "Image providers must classify HTTP-200 busy/error envelopes before persistence, retry bounded busy backpressure, honor Retry-After/body delay, and fail closed on malformed payloads."
+    priority: high
+    category: reliability
+    status: INTEGRATED
+    owner_role: AI / LLM Engineer
+    owner_agent: next_audit2
+    base_sha: e3358dc
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/llm/images.py
+      - tests/test_image_busy_envelope.py
+    depends_on: [P54-D]
+    blocked_by: []
+    p_refs: []
+    acceptance: "OpenAI-compatible and Cloudflare HTTP-200 structured/plain busy envelopes retry within the bounded image budget, header Retry-After wins over body delay, malformed/non-busy 200 raises ProviderUnavailable, valid image persistence remains unchanged, and existing 429/5xx behavior remains unchanged."
+    test_commands:
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_image_busy_envelope.py tests/test_w28l2_nonchat_resilience.py"
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    started_at: '2026-12-19T22:00:00+03:00'
+    updated_at: '2026-12-19T22:55:00+03:00'
+    completed_at: '2026-12-19T22:55:00+03:00'
+    evidence:
+      - 'CODE_VERIFIED: _provider_request classifies OpenAI-compatible and Cloudflare HTTP-200 envelopes before persistence; binary image responses and Pollinations remain on their existing path.'
+      - 'TEST_VERIFIED: RED 7 passed/5 failed/7.29s; GREEN focused 26 passed/0 failed/11.10s; broader image/provider slice 35 passed/0 failed/19.21s.'
+      - 'TEST_VERIFIED: final frozen full suite 5198 passed/0 failed/33 skipped/4 xfailed/2 warnings/514.25s, native exit 0.'
+      - 'CODE_VERIFIED: non-object JSON fails closed as ProviderUnavailable; busy exhaustion preserves ProviderBusy retry metadata; header Retry-After takes precedence over body retry_after_s.'
+      - 'UNKNOWN: live image providers and remote availability; package remains offline-only.'
+    next_action: 'P54-E integrated. Continue with a new read-only reliability audit; live rollout, CI and push remain owner-gated.'

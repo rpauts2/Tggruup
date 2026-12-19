@@ -28,11 +28,19 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from tgfarm.core.errors import ProviderUnavailable
+from tgfarm.core.errors import ProviderBusy, ProviderUnavailable
 from tgfarm.core.logging import get_logger
 from tgfarm.core.ratelimit import RATE
 from tgfarm.core.settings import get_settings
 from tgfarm.llm.image_budget import budgeted_image_call
+from tgfarm.llm.client import (
+    _envelope_error,
+    _envelope_failure,
+    _envelope_retry_after,
+    _is_busy_signal,
+    _retry_after,
+    record_stat,
+)
 
 log = get_logger(__name__)
 
@@ -44,7 +52,81 @@ _RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504})
 _MAX_ATTEMPTS = 3
 _BACKOFF_BASE_S = 0.5
 _RETRY_AFTER_CAP_S = 20.0
+_IMAGE_BUSY_DEFAULT_WAIT_S = 2.0
 
+
+def _cloudflare_envelope_error(data) -> tuple[str, str] | None:
+    """Extract the first Workers AI error while preserving its code/message."""
+    if not isinstance(data, dict):
+        return None
+    errors = data.get("errors")
+    if not isinstance(errors, list) or not errors:
+        return None
+    first = errors[0]
+    if isinstance(first, dict):
+        code = str(first.get("code") or first.get("type") or "").strip().lower()
+        message = str(first.get("message") or first.get("msg") or "")
+        return code or "error", message
+    if isinstance(first, str) and first.strip():
+        return "error", first.strip()
+    return "error", ""
+
+
+def _image_envelope_error(data) -> tuple[str, str] | None:
+    """Classify OpenAI and Cloudflare JSON error envelopes."""
+    cloudflare = _cloudflare_envelope_error(data)
+    if cloudflare is not None:
+        return cloudflare
+    return _envelope_error(data)
+
+
+def _image_envelope_retry_after(data) -> float | None:
+    """Read retry delay from either provider's JSON error shape."""
+    wait = _envelope_retry_after(data)
+    if wait is not None:
+        return wait
+    if isinstance(data, dict) and isinstance(data.get("errors"), list) and data["errors"]:
+        first = data["errors"][0]
+        if isinstance(first, dict):
+            return _envelope_retry_after({"error": first})
+    return None
+
+
+def _image_envelope_failure(code: str, message: str, wait: float | None) -> Exception:
+    """Return a retryable busy failure or a terminal provider failure."""
+    if _is_busy_signal(code, message) or code.strip().lower() in {"busy", "upstream_busy"}:
+        detail = f"image envelope {code or 'busy'}: {message[:160]}"
+        return ProviderBusy(detail, retry_after=wait or _IMAGE_BUSY_DEFAULT_WAIT_S)
+    return _envelope_failure(code, message, wait)
+
+
+def _http_200_failure(resp) -> Exception | None:
+    """Classify a JSON HTTP-200 error before a provider can persist fake data."""
+    content_type = (resp.headers.get("content-type") or "").lower()
+    if content_type.startswith("image/"):
+        return None
+    try:
+        payload = resp.json()
+    except (TypeError, ValueError):
+        message = (resp.text or "").strip()
+        if _is_busy_signal("", message) or message.lower() in {"busy", "overloaded"}:
+            wait = _retry_after(resp, default=None)
+            return _image_envelope_failure("busy", message, wait)
+        return ProviderUnavailable(f"image provider: 200 invalid JSON: {message[:160]}")
+
+    if not isinstance(payload, dict):
+        return ProviderUnavailable("image provider: 200 malformed JSON object")
+
+    envelope = _image_envelope_error(payload)
+    if envelope is None:
+        return None
+    code, message = envelope
+    wait = _retry_after(resp, default=None)
+    if wait is None:
+        wait = _image_envelope_retry_after(payload)
+    failure = _image_envelope_failure(code, message, wait)
+    record_stat("images", "envelope_busy" if isinstance(failure, ProviderBusy) else "envelope_error")
+    return failure
 
 def _retry_delay_seconds(resp, attempt: int) -> float:
     """Seconds to wait before the next attempt.
@@ -69,6 +151,7 @@ async def _provider_request(
     body: dict | None,
     timeout: float,
     follow_redirects: bool = False,
+    classify_200: bool = False,
 ):
     """One outbound image call with a bounded retry for retryable statuses only.
 
@@ -90,6 +173,25 @@ async def _provider_request(
             kwargs["json"] = body
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=follow_redirects) as client:
             resp = await client.request(method, url, **kwargs)
+        if classify_200 and resp.status_code == 200:
+            failure = _http_200_failure(resp)
+            if failure is not None:
+                if not isinstance(failure, ProviderBusy):
+                    raise failure
+                if attempt == _MAX_ATTEMPTS - 1:
+                    raise failure
+                delay = min(
+                    _RETRY_AFTER_CAP_S,
+                    max(0.0, float(failure.retry_after)),
+                )
+                log.warning(
+                    "image provider busy, retrying in %.1fs (attempt %d/%d)",
+                    delay,
+                    attempt + 2,
+                    _MAX_ATTEMPTS,
+                )
+                await asyncio.sleep(delay)
+                continue
         if resp.status_code not in _RETRYABLE_STATUSES or attempt == _MAX_ATTEMPTS - 1:
             return resp
         delay = _retry_delay_seconds(resp, attempt)
@@ -208,6 +310,7 @@ class ImageProvider:
             headers=headers,
             body=body,
             timeout=self._timeout,
+            classify_200=True,
         )
 
         if resp.status_code in (401, 403):
@@ -292,6 +395,7 @@ class CloudflareImageProvider:
             headers=headers,
             body=body,
             timeout=self._timeout,
+            classify_200=True,
         )
 
         if resp.status_code in (401, 403):
