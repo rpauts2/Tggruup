@@ -220,9 +220,11 @@ class _Anthropic(_Provider):
         envelope = _envelope_error(data)
         if envelope is not None:
             code, message = envelope
-            busy = code in _BUSY_CODES
+            busy = _is_busy_signal(code, message)
             record_stat(self.name, "envelope_busy" if busy else "envelope_error")
-            raise _envelope_failure(code, message, _retry_after(resp, default=None))
+            header_wait = _retry_after(resp, default=None)
+            wait = header_wait if header_wait is not None else _envelope_retry_after(data)
+            raise _envelope_failure(code, message, wait)
         if not isinstance(data, dict) or not data.get("content"):
             record_stat(self.name, "malformed_200")
             raise ProviderUnavailable(f"anthropic: 200 without content: {resp.text[:160]}")
@@ -258,6 +260,31 @@ def _retry_after(resp: Any, *, default: float | None) -> float | None:
         record_stat("resilience", "retry_after_honoured")
         return parsed
     return default
+
+
+def _envelope_retry_after(data: Any) -> float | None:
+    """Read a retry delay carried in a JSON error envelope.
+
+    OpenAI-compatible gateways sometimes return HTTP 200 with an
+    error.retry_after_s field instead of an HTTP Retry-After header. Treat
+    that body field as the same scheduling instruction, while leaving the
+    outer call budget responsible for bounding how long it may be honoured.
+    """
+    if not isinstance(data, dict):
+        return None
+    error = data.get("error")
+    values: list[Any] = []
+    for source in (error if isinstance(error, dict) else {}, data):
+        for key in ("retry_after_s", "retry_after", "retryAfter", "retry_after_seconds"):
+            if key in source:
+                values.append(source[key])
+    for value in values:
+        if isinstance(value, bool):
+            continue
+        parsed = res.parse_retry_after(str(value))
+        if parsed is not None:
+            return parsed
+    return None
 
 
 #: Envelope codes that mean "ask again shortly", not "this is broken". A
@@ -309,7 +336,30 @@ def _envelope_error(data: Any) -> tuple[str, str] | None:
     code_value = data.get("code")
     if isinstance(code_value, int) and code_value not in (0, 200):
         return str(code_value), str(data.get("msg") or data.get("message") or "")
+    message = str(data.get("msg") or data.get("message") or "").strip()
+    if message and _is_busy_signal("", message):
+        return "busy", message
     return None
+
+
+def _is_busy_signal(code: str, message: str) -> bool:
+    """Recognise busy wording when a gateway omits its structured code."""
+    if code in _BUSY_CODES:
+        return True
+    text = f"{code} {message}".strip().lower()
+    return any(
+        marker in text
+        for marker in (
+            "service is busy",
+            "upstream busy",
+            "temporarily busy",
+            "temporarily overloaded",
+            "overloaded",
+            "capacity exceeded",
+            "try again in a moment",
+            "please try again shortly",
+        )
+    )
 
 
 def _envelope_failure(code: str, message: str, wait: float | None) -> Exception:
@@ -321,7 +371,7 @@ def _envelope_failure(code: str, message: str, wait: float | None) -> Exception:
     the next candidate without parking the provider.
     """
     detail = f"envelope {code or 'error'}: {message[:160]}"
-    if code in _BUSY_CODES:
+    if _is_busy_signal(code, message):
         return ProviderBusy(detail, retry_after=wait or _BUSY_DEFAULT_WAIT_S)
     return ProviderUnavailable(detail)
 
@@ -561,7 +611,7 @@ class _OpenAI(_Provider):
                 envelope = _envelope_error(data)
                 if envelope is not None:
                     code, message = envelope
-                    busy = code in _BUSY_CODES
+                    busy = _is_busy_signal(code, message)
                     record_stat(
                         self.name, "envelope_busy" if busy else "envelope_error"
                     )
@@ -569,7 +619,8 @@ class _OpenAI(_Provider):
                         f"{self.name}:{candidate}",
                         "envelope_busy" if busy else "envelope_error",
                     )
-                    wait = _retry_after(resp, default=None)
+                    header_wait = _retry_after(resp, default=None)
+                    wait = header_wait if header_wait is not None else _envelope_retry_after(data)
                     if busy:
                         # A momentary upstream, not a dead model: do not park
                         # the candidate or the provider. Keep the last error so
