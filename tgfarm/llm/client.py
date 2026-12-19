@@ -770,8 +770,30 @@ class _Ollama(_Provider):
             raise _server_error(f"ollama {resp.status_code}", _retry_after(resp, default=None))
         if resp.status_code != 200:
             raise ProviderUnavailable(f"ollama {resp.status_code}: {resp.text[:200]}")
-        return resp.json()["message"]["content"]
+        try:
+            data = resp.json()
+        except (TypeError, ValueError):
+            record_stat(self.name, "malformed_200")
+            raise ProviderUnavailable(f"ollama: malformed 200 JSON: {resp.text[:160]}")
 
+        envelope = _envelope_error(data)
+        if envelope is not None:
+            code, message = envelope
+            busy = _is_busy_signal(code, message)
+            record_stat(self.name, "envelope_busy" if busy else "envelope_error")
+            header_wait = _retry_after(resp, default=None)
+            wait = header_wait if header_wait is not None else _envelope_retry_after(data)
+            raise _envelope_failure(code, message, wait)
+
+        if not isinstance(data, dict):
+            record_stat(self.name, "malformed_200")
+            raise ProviderUnavailable("ollama: 200 without message content")
+        message = data.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, str) or not content.strip():
+            record_stat(self.name, "malformed_200")
+            raise ProviderUnavailable(f"ollama: 200 without content: {resp.text[:160]}")
+        return content
 
 def _skip_provider(name: str, reason: str) -> None:
     """One line per entry that cannot work, instead of a silent hole in the chain.

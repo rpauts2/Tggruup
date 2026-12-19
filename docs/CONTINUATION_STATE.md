@@ -404,3 +404,17 @@ CI: run #43489547500 на `a7e6de8` — **GREEN** (Linux test + Windows, 4301 pa
 - P54-D is queued for the next step: Ollama HTTP-200 busy/malformed envelope
   handling. Live providers, production DB writes, publication, CI and remote
   rollout remain UNKNOWN; no live action or push was performed.
+
+## Checkpoint 2026-12-19 - P54-D Ollama envelope acceptance GREEN
+
+- P54-D is integrated offline. _Ollama.complete classifies structured/plain
+  HTTP-200 busy and error envelopes before reading message.content, honors
+  header Retry-After before body retry_after_s, and rejects malformed or
+  non-busy 200 responses as ProviderUnavailable.
+- TDD evidence: RED 5 failed / 3 passed / 5.68s; focused GREEN 16 passed /
+  0 failed / 15.00s; all tests/test_llm*.py 47 passed / 0 failed / 28.77s.
+- Final frozen full suite: 5183 passed / 0 failed / 33 skipped / 4 xfailed /
+  2 warnings in 499.42s; native exit 0. Live Ollama behavior remains UNKNOWN.
+- Queue is now 101 tasks; P54-E is the next read-only reliability audit for
+  HTTP-200 busy envelopes in image generation. No production DB, live call,
+  publication, restart, CI or push was performed.

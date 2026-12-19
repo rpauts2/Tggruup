@@ -4360,9 +4360,9 @@ tasks:
     description: "Ollama must classify HTTP-200 error envelopes before reading message.content, retry busy backpressure through the existing LLMClient loop, and fail closed on malformed 200 responses."
     priority: high
     category: reliability
-    status: BACKLOG
+    status: INTEGRATED
     owner_role: AI / LLM Engineer
-    owner_agent: null
+    owner_agent: next_audit2
     base_sha: 9407ce0
     worktree: .
     branch: main
@@ -4375,14 +4375,17 @@ tasks:
     acceptance: "Ollama structured or plain busy HTTP-200 envelopes raise ProviderBusy with body/header retry delay and are retried by LLMClient without opening the breaker; normal message content remains unchanged; malformed or non-busy 200 raises ProviderUnavailable; existing 429/5xx handling remains unchanged."
     test_commands:
       - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_llm_ollama_envelope.py tests/test_llm_ollama_reprobe.py tests/test_llm_busy_retry_contract.py tests/test_llm_busy_not_a_breaker_failure.py"
-    review_status: PENDING
-    integration_status: NOT_INTEGRATED
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: INTEGRATED
     retry_count: 0
     attempt_limit: 2
-    started_at: null
-    updated_at: '2026-12-19T18:25:00+03:00'
-    completed_at: null
+    started_at: '2026-12-19T20:45:00+03:00'
+    updated_at: '2026-12-19T21:58:00+03:00'
+    completed_at: '2026-12-19T21:58:00+03:00'
     evidence:
-      - 'CODE_VERIFIED: read-only audit found _Ollama.complete reading resp.json()[message][content] without envelope classification at tgfarm/llm/client.py lines 740-773.'
+      - 'CODE_VERIFIED: _Ollama.complete classifies HTTP-200 envelopes before message.content, honors header Retry-After before body retry_after_s, and rejects malformed/missing content with ProviderUnavailable.'
+      - 'TEST_VERIFIED: RED 5 failed/3 passed/5.68s on the new envelope contracts; focused GREEN 16 passed/0 failed/15.00s; all tests/test_llm*.py 47 passed/0 failed/28.77s.'
+      - 'TEST_VERIFIED: final frozen full suite 5183 passed/0 failed/33 skipped/4 xfailed/2 warnings/499.42s, native exit 0.'
+      - 'CODE_VERIFIED: LLMClient._obtain catches ProviderBusy in the rate-limit path, excludes it from breaker failures, and retries the Ollama call with the selected delay.'
       - 'UNKNOWN: live Ollama behavior and remote provider availability; package remains offline-only.'
-    next_action: 'Start only after P54-C is integrated; write RED tests first and preserve shared envelope/breaker contracts.'
+    next_action: 'P54-D integrated. Next unblocked reliability audit is P54-E for HTTP-200 busy envelopes in image generation; live rollout and push remain owner-gated.'
