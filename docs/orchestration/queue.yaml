@@ -3972,12 +3972,12 @@ tasks:
 
   - id: P53-A
     title: Define validated metric provenance and whole-snapshot selection
-    description: "Proposed coordinated P50-D follow-up from read-only consumer audit; actual implementation and trusted metric provenance remain UNKNOWN."
+    description: "Validated metric provenance and whole-snapshot selection are integrated and consumed by the accepted P53 reader and writer packages."
     priority: high
     category: reliability
-    status: ACCEPTED
+    status: INTEGRATED
     owner_role: Data Engineer
-    owner_agent: p53_identity
+    owner_agent: coordinator
     base_sha: 7f227590993d2aa5bdd8d9186547f213f210c7be
     worktree: .
     branch: main
@@ -3991,16 +3991,16 @@ tasks:
     test_commands:
       - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_measurement_provenance.py tests/test_post_stat_provenance_schema.py"
     review_status: COORDINATOR_ACCEPTED
-    integration_status: ACCEPTED
+    integration_status: INTEGRATED
     retry_count: 0
     attempt_limit: 2
     started_at: '2026-12-13T15:45:00+00:00'
-    updated_at: '2026-12-13T16:00:36+00:00'
-    completed_at: '2026-12-13T16:00:36+00:00'
+    updated_at: '2026-12-19T18:10:00+03:00'
+    completed_at: '2026-12-19T18:10:00+03:00'
     evidence:
-      - 'CODE_VERIFIED: static consumer audit found post_id-only upserts/latest selection and legacy metric-derived caches; no live origin inferred.'
-      - 'TEST_VERIFIED: RED missing module collection1error/1.09s; agent116passed/9.33s; root independently read new code/tests and required116passed/0failed/0skipped/9.93s. Pure stored-identity validation only; consumers not yet integrated.'
-    next_action: 'Integrate accepted helper with primary receipt and global ownership checks in P53-B; helper alone is not a completed provenance repair.'
+      - 'CODE_VERIFIED: helper classifies stored identities, canonical material and whole latest snapshots. P53-B through P53-G consume this contract.'
+      - 'TEST_VERIFIED: original helper 116 passed/0 failed/9.93s; P53 reader and writer acceptance completed in later packages.'
+    next_action: 'Closed by P53-B through P53-G integration. Live provenance and production latency remain UNKNOWN.'
 
   - id: P53-B
     title: Separate trusted analytics cohorts from legacy display aggregates
