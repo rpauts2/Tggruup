@@ -81,11 +81,20 @@ async def main():
 
     from contextlib import ExitStack
     from tgfarm import s12_learning as learning
-    for evidence, expected in [({"one": {"quality": 0.7, "n": 5}}, 2),
-                               ({"one": {"quality": 0.7, "n": 5},
-                                 "two": {"quality": 0.3, "n": 5}}, 3)]:
+    provenance = lambda n: {
+        "version": learning.PROVENANCE_VERSION,
+        "cohort": "trusted_primary",
+        "materials": n,
+    }
+    for evidence, expected in [
+        ({"one": {"quality": 0.7, "n": 5, "provenance": provenance(5)}}, 2),
+        ({
+            "one": {"quality": 0.7, "n": 5, "provenance": provenance(5)},
+            "two": {"quality": 0.3, "n": 5, "provenance": provenance(5)},
+        }, 3),
+    ]:
         with ExitStack() as stack:
-            for name, value in [("angle_performance", {"synthetic": 1}),
+            for name, value in [("angle_performance", evidence),
                                 ("_confidence_weighted_qualities", (0.5, evidence)),
                                 ("hook_style_performance", {}),
                                 ("learn_format_lessons", {"written": 0}),
