@@ -4176,10 +4176,10 @@ tasks:
 
   - id: P53-F
     title: Write exact Telegram observation identity after reader safety
-    description: "Recovered by the coordinator after the previous executor ended; offline acceptance is running. Production rollout remains owner-gated."
+    description: "Telegram metric writer binds observations to immutable publication receipts and peer-verified message identities. Production rollout remains owner-gated."
     priority: high
     category: reliability
-    status: RUNNING
+    status: INTEGRATED
     owner_role: Data Engineer
     owner_agent: coordinator
     base_sha: 7f227590993d2aa5bdd8d9186547f213f210c7be
@@ -4196,27 +4196,29 @@ tasks:
     acceptance: "Known TG material uses the persisted Post chat/message receipt ahead of mutable Channel configuration; capture that pair before await and refuse the write if Post ownership or identity changes before persistence. Verify the Telegram response peer and positive message ID against the exact request pair. Successful observation UTC day scopes upsert by full platform material collector day tuple; never match or overwrite legacy NULL rows. Same tuple different post owner fails without reassignment. Same-day writes refresh the whole snapshot; next UTC day creates an observation even with unchanged counters. Channel-only compatibility remains UNKNOWN and appends a NULL-identity row without stamping Post. Tests isolate temporary DB and responses, with no live collection."
     test_commands:
       - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_tg_metric_provenance.py tests/test_tg_post_stats_collection.py tests/test_telegram_metrics_platform_scope.py"
-    review_status: PENDING
-    integration_status: NOT_INTEGRATED
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: INTEGRATED
     retry_count: 0
     attempt_limit: 2
     started_at: '2026-12-13T19:40:00+00:00'
-    updated_at: '2026-12-14T08:15:00+00:00'
-    completed_at: null
+    updated_at: '2026-12-19T15:40:00+03:00'
+    completed_at: '2026-12-19T15:40:00+03:00'
     evidence:
       - 'CODE_VERIFIED: static consumer audit found post_id-only upserts/latest selection and legacy metric-derived caches; no live origin inferred.'
-    next_action: 'Implement strict RED cases for persisted Post receipt precedence/immutable await pair/response peer and exact day tuple; repair only test_tg_sync/post_stats paths after valid identities fail. Production live writes remain owner-gated.'
+      - 'TEST_VERIFIED: focused writer suite 128 passed/0 failed/13.16s; full Telegram writer suite 5149 passed/0 failed/33 skipped/4 xfailed/2 warnings/1169.11s, native exit 0.'
+      - 'TEST_VERIFIED: independent review 20 passed/0 failed/7.07s with empty proxies and dry/off mode.'
+    next_action: 'Proceed to P53-G Dzen/VK writers. Live peer behavior, production writes, concurrent DB race and CI remain UNKNOWN.'
 
   - id: P53-G
     title: Write verified Dzen and VK identities with scoped daily updates
-    description: "Proposed coordinated P50-D follow-up from read-only consumer audit; actual implementation and trusted metric provenance remain UNKNOWN."
+    description: "Offline implementation of exact Dzen/VK receipt-bound daily observations, after accepted reader and Telegram writer packages."
     priority: high
     category: reliability
-    status: BACKLOG
+    status: INTEGRATED
     owner_role: Data Engineer
-    owner_agent: null
+    owner_agent: coordinator
     base_sha: 7f227590993d2aa5bdd8d9186547f213f210c7be
-    worktree: null
+    worktree: .
     branch: main
     allowed_paths:
       - tgfarm/s8_analytics/dzen_web.py
@@ -4225,19 +4227,61 @@ tasks:
       - tests/test_dzen_metric_provenance.py
       - tests/test_vk_metric_provenance.py
       - tests/test_vk_stats_failure_status.py
+      - tests/test_vk_stats_window.py
+      - tests/test_vk_metrics.py
+      - tests/test_dzen_metrics_matching.py
+      - tests/test_dzen_analytics.py
     depends_on: [P53-F]
     blocked_by: []
     p_refs: []
     acceptance: "Dzen canonical verified URL and globally unambiguous ownership required; title-only guess cannot establish known provenance. VK verifies full returned owner_id and post id against receipt rather than current settings. Same-day scoped latest update and next-day refresh replace append-on-change; legacy untouched and cross-owner collision refused. Preserve generic record_post_stat compatibility for synthetic UNKNOWN writes. Review Dzen publisher twin without importing browser stack. No production access or network collection."
     test_commands:
       - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_dzen_metric_provenance.py tests/test_vk_metric_provenance.py tests/test_vk_stats_failure_status.py tests/test_dzen_metrics_matching.py tests/test_dzen_analytics.py tests/test_vk_stats_window.py"
-    review_status: PENDING
-    integration_status: NOT_INTEGRATED
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: INTEGRATED
     retry_count: 0
     attempt_limit: 2
-    started_at: null
-    updated_at: '2026-12-13T15:24:00+00:00'
-    completed_at: null
+    started_at: '2026-12-19T15:40:00+03:00'
+    updated_at: '2026-12-19T16:35:00+03:00'
+    completed_at: '2026-12-19T16:35:00+03:00'
     evidence:
       - 'CODE_VERIFIED: static consumer audit found post_id-only upserts/latest selection and legacy metric-derived caches; no live origin inferred.'
-    next_action: 'After P53-F and full reader acceptance, add RED for exact Dzen canonical receipt ownership and VK owner_id/post_id receipt pair. Audit title fallback as UNKNOWN; no live collection.'
+      - 'TEST_VERIFIED: RED 3 VK failures from removed owner precondition; after repair and strict fixture migration, G scoped suite 52 passed/0 failed/2 warnings in 18.03s.'
+      - 'CODE_VERIFIED: Dzen title-only matches persist NULL-identity UNKNOWN rows and do not mutate receipts; exact canonical receipt uses dzen_studio_v1/day upsert. VK reads canonical receipt owner/post pair, validates response owner_id/id, scans global receipt conflicts, and writes vk_wall_v1/day snapshots.'
+      - 'TEST_VERIFIED: independent review 52 passed/0 failed/13.84s; timestamp boundary fixed by one observed_at UTC value for Dzen/VK day and collected_at, with classify_snapshot(kind=known) assertions.'
+      - 'TEST_VERIFIED: first full suite 5155 passed/6 failed/33 skipped/4 xfailed/2 warnings/804.09s; all failures were compatibility seams. Restored _owner_id, preserved _journal_id_index last-row compatibility while keeping strict conflict gate in record_publication_metrics, and migrated VK response fixture to require owner_id. Compatibility slice 35 passed/0 failed/8.65s; G focused suite 52 passed/0 failed/22.41s.'
+      - 'TEST_VERIFIED: final frozen full suite 5161 passed/0 failed/33 skipped/4 xfailed/2 warnings/579.27s, native exit 0.'
+    next_action: 'G integrated. Live Dzen/VK collection, production rollout and CI remain owner-gated/UNKNOWN.'
+
+  - id: P54-A
+    title: Retry busy HTTP-200 LLM envelopes from body signals
+    description: "Retry upstream-busy envelopes immediately inside the bounded LLM call, honoring JSON retry_after_s and plain busy wording without opening the breaker."
+    priority: high
+    category: reliability
+    status: INTEGRATED
+    owner_role: AI / LLM Engineer
+    owner_agent: coordinator
+    base_sha: 5f6704f
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/llm/client.py
+      - tests/test_llm_busy_retry_contract.py
+    depends_on: []
+    blocked_by: []
+    p_refs: []
+    acceptance: "HTTP-200 error envelopes with structured busy code or recognized busy wording raise ProviderBusy, retry within llm_max_retries, honor a valid JSON retry_after_s when no header exists, and never count as breaker failures. Non-busy envelopes retain model rotation behavior."
+    test_commands:
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_llm_busy_retry_contract.py tests/test_llm_busy_envelope.py tests/test_llm_busy_not_a_breaker_failure.py tests/test_llm_anthropic_envelope.py"
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    started_at: '2026-12-19T15:38:00+03:00'
+    updated_at: '2026-12-19T16:35:00+03:00'
+    completed_at: '2026-12-19T16:35:00+03:00'
+    evidence:
+      - 'TEST_VERIFIED: RED 3 failed/3.33s on missing body-delay and plain-busy helpers; GREEN targeted suite 14 passed/0 failed/14.16s.'
+      - 'CODE_VERIFIED: OpenAI and Anthropic envelope paths prefer HTTP Retry-After, then JSON retry_after_s/retry_after; busy wording maps to ProviderBusy and the existing outer loop preserves breaker exclusion and bounded waits.'
+      - 'TEST_VERIFIED: final frozen full suite 5161 passed/0 failed/33 skipped/4 xfailed/2 warnings/579.27s, native exit 0.'
+    next_action: 'P54-A integrated. Push/CI remains owner-requested; no live provider or publication action was performed.'

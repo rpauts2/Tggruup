@@ -336,3 +336,22 @@ CI: run #43489547500 на `a7e6de8` — **GREEN** (Linux test + Windows, 4301 pa
 - P53-F now RUNNING, owner p53_tg_writer, worktree . on main, timestamp 19:40 UTC. Exclusive allowed paths tg_sync.py, tguser/__init__.py, new tests/test_tg_metric_provenance.py, and tests/test_tg_post_stats_collection.py. Agent brief requires RED first, exact Post/request/response identity, UTC tuple writes and preserving legacy UNKNOWN. No live session or DB. Root owns queue/docs and final diff/seam review.
 - P53-G remains BACKLOG, dependency F. Official VKCOM schema5.199/local contract and Dzen/VK writer defects are documented in WORKPLAN_20261213.md. G scope now includes tests/test_vk_stats_failure_status.py for full response-pair migration.
 - No production DB, live API/network/session, process restart, commit/push; /compact unavailable.
+
+## Checkpoint 2026-12-19 - P53-F/G and P54-A accepted
+
+- Resumed clean HEAD 5f6704f; all prior dirty work preserved. P53-F was accepted
+  after independent review. P53-G and P54-A are now INTEGRATED in the queue;
+  queue validator reports 97 tasks, 0 problems.
+- P53-G binds Dzen/VK metric snapshots to canonical publication receipts,
+  rejects title-only promotion and owner conflicts, and shares one UTC
+  observed_at between day and collection timestamp. P54-A retries HTTP-200 busy
+  LLM envelopes from structured or plain signals, reading JSON retry_after_s
+  without opening the breaker.
+- Final frozen full suite: 5161 passed, 0 failed, 33 skipped, 4 xfailed, 2
+  warnings / 579.27s; native exit 0. Preflight compileall, JS syntax, queue,
+  secret scan and diff-check all exit 0. Durable evidence is recorded in
+  docs/WORKPLAN_20261219.md and the TEMP acceptance log/marker.
+- No production DB, live API/network/session, publication, restart, CI or push
+  was performed. Remaining unknowns are live collection, concurrent mutation,
+  native GUI, CI of this dirty tree and remote publication. Next: final diff
+  review, one local commit, then wait for an explicit push request.
