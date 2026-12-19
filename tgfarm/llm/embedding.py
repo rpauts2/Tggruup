@@ -21,8 +21,16 @@ from typing import Protocol
 
 import numpy as np
 
-from tgfarm.core.errors import ProviderUnavailable
+from tgfarm.core.errors import ProviderBusy, ProviderUnavailable
 from tgfarm.core.logging import get_logger
+from tgfarm.llm.client import (
+    _envelope_error,
+    _envelope_failure,
+    _envelope_retry_after,
+    _is_busy_signal,
+    _retry_after,
+    record_stat,
+)
 from tgfarm.core.settings import get_settings
 from tgfarm.core.text import char_ngrams, content_tokens
 
@@ -52,6 +60,45 @@ def _retry_delay_seconds(resp, attempt: int) -> float:
         except ValueError:
             pass
     return min(_RETRY_AFTER_CAP_S, _BACKOFF_BASE_S * 2**attempt)
+
+
+def _http_200_failure(resp):
+    """Classify an HTTP-200 embedding body before it can become a fake vector."""
+    try:
+        payload = resp.json()
+    except (TypeError, ValueError):
+        message = (resp.text or "").strip()
+        if _is_busy_signal("", message):
+            wait = _retry_after(resp, default=None)
+            return _envelope_failure("busy", message, wait)
+        return ProviderUnavailable(
+            f"openai embeddings: 200 invalid JSON: {message[:160]}"
+        )
+
+    envelope = _envelope_error(payload)
+    if envelope is not None:
+        code, message = envelope
+        wait = _retry_after(resp, default=None)
+        if wait is None:
+            wait = _envelope_retry_after(payload)
+        failure = _envelope_failure(code, message, wait)
+        record_stat(
+            "openai",
+            (
+                "embedding_envelope_busy"
+                if isinstance(failure, ProviderBusy)
+                else "embedding_envelope_error"
+            ),
+        )
+        return failure
+
+    if (
+        not isinstance(payload, dict)
+        or not isinstance(payload.get("data"), list)
+        or not payload["data"]
+    ):
+        return ProviderUnavailable("openai embeddings: 200 without data")
+    return None
 
 
 class Embedder(Protocol):
@@ -129,6 +176,27 @@ class OpenAIEmbedder:
                 json={"model": self._model, "input": batch},
                 timeout=_REQUEST_TIMEOUT_S,
             )
+            if resp.status_code == 200:
+                failure = _http_200_failure(resp)
+                if failure is None:
+                    return resp
+                if (
+                    not isinstance(failure, ProviderBusy)
+                    or attempt == _MAX_ATTEMPTS - 1
+                ):
+                    raise failure
+                delay = min(
+                    _RETRY_AFTER_CAP_S,
+                    max(0.0, float(failure.retry_after)),
+                )
+                log.warning(
+                    "openai embeddings busy, retrying in %.1fs (attempt %d/%d)",
+                    delay,
+                    attempt + 2,
+                    _MAX_ATTEMPTS,
+                )
+                time.sleep(delay)
+                continue
             if resp.status_code not in _RETRYABLE_STATUSES or attempt == _MAX_ATTEMPTS - 1:
                 return resp
             delay = _retry_delay_seconds(resp, attempt)
@@ -154,9 +222,18 @@ class OpenAIEmbedder:
             resp = self._post_batch(httpx, batch)
             if resp.status_code != 200:
                 raise ProviderUnavailable(f"openai embeddings {resp.status_code}: {resp.text[:200]}")
-            payload = resp.json()["data"]
-            payload.sort(key=lambda row: row["index"])
-            vectors.extend(row["embedding"] for row in payload)
+            try:
+                body = resp.json()
+            except (TypeError, ValueError) as exc:
+                raise ProviderUnavailable("openai embeddings: 200 invalid JSON") from exc
+            payload = body.get("data") if isinstance(body, dict) else None
+            if not isinstance(payload, list) or not payload:
+                raise ProviderUnavailable("openai embeddings: 200 without data")
+            try:
+                payload.sort(key=lambda row: row["index"])
+                vectors.extend(row["embedding"] for row in payload)
+            except (KeyError, TypeError) as exc:
+                raise ProviderUnavailable("openai embeddings: malformed data") from exc
         return np.asarray(vectors, dtype=np.float32)
 
     def embed(self, text: str) -> np.ndarray:

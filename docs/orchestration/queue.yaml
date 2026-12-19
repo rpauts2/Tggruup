@@ -4319,3 +4319,70 @@ tasks:
       - 'TEST_VERIFIED: preflight compileall, node syntax, secret scan, diff-check all exit 0; queue 98/0.'
       - 'TEST_VERIFIED: full suite 5167 passed/0 failed/33 skipped/4 xfailed/2 warnings in 678.16s, native exit 0.'
     next_action: 'Commit the accepted P54-B change locally. Push and CI remain separate because no push was requested in this turn.'
+
+  - id: P54-C
+    title: Retry HTTP-200 busy envelopes in OpenAI embeddings
+    description: "OpenAI embedding batches must classify HTTP-200 upstream-busy envelopes before reading data, honor retry_after_s or Retry-After, and fail closed on malformed non-busy payloads."
+    priority: high
+    category: reliability
+    status: INTEGRATED
+    owner_role: AI / LLM Engineer
+    owner_agent: coordinator
+    base_sha: 9407ce0
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/llm/embedding.py
+      - tests/test_embedding_busy_envelope.py
+    depends_on: [P54-A]
+    blocked_by: []
+    p_refs: []
+    acceptance: "HTTP-200 structured or plain busy envelopes retry within the bounded embedding budget, honor JSON retry_after_s and HTTP Retry-After, valid data still yields vectors, malformed non-busy 200 raises ProviderUnavailable, and no fabricated vectors are returned. Existing 429/5xx retry behavior remains unchanged."
+    test_commands:
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_embedding_busy_envelope.py tests/test_w28l2_nonchat_resilience.py"
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    started_at: '2026-12-19T18:10:00+03:00'
+    updated_at: '2026-12-19T20:37:00+03:00'
+    completed_at: '2026-12-19T20:37:00+03:00'
+    evidence:
+      - 'TEST_VERIFIED: RED 4 failed/0 passed in the new envelope suite; failures were KeyError(data) on HTTP-200 error bodies.'
+      - 'CODE_VERIFIED: _http_200_failure classifies structured/plain busy and malformed 200 bodies before vector extraction; shared helpers honor HTTP Retry-After first, then JSON retry_after_s.'
+      - 'TEST_VERIFIED: focused embedding plus W28-L2 suite 17 passed/0 failed/1.12s; broader LLM slice 39 passed/0 failed/22.49s.'
+      - 'TEST_VERIFIED: final frozen full suite 5173 passed/0 failed/33 skipped/4 xfailed/2 warnings in 528.18s, native exit 0.'
+      - 'CODE_VERIFIED: S1 _persist_detailed consumes get_embedder().embed; the seam now fails closed or retries instead of leaking KeyError(data).'
+    next_action: 'P54-C integrated. P54-D Ollama envelope package is the next unblocked reliability task; live provider behavior remains UNKNOWN.'
+
+  - id: P54-D
+    title: Reject Ollama HTTP-200 busy and malformed envelopes
+    description: "Ollama must classify HTTP-200 error envelopes before reading message.content, retry busy backpressure through the existing LLMClient loop, and fail closed on malformed 200 responses."
+    priority: high
+    category: reliability
+    status: BACKLOG
+    owner_role: AI / LLM Engineer
+    owner_agent: null
+    base_sha: 9407ce0
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/llm/client.py
+      - tests/test_llm_ollama_envelope.py
+    depends_on: [P54-C]
+    blocked_by: []
+    p_refs: []
+    acceptance: "Ollama structured or plain busy HTTP-200 envelopes raise ProviderBusy with body/header retry delay and are retried by LLMClient without opening the breaker; normal message content remains unchanged; malformed or non-busy 200 raises ProviderUnavailable; existing 429/5xx handling remains unchanged."
+    test_commands:
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_llm_ollama_envelope.py tests/test_llm_ollama_reprobe.py tests/test_llm_busy_retry_contract.py tests/test_llm_busy_not_a_breaker_failure.py"
+    review_status: PENDING
+    integration_status: NOT_INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    started_at: null
+    updated_at: '2026-12-19T18:25:00+03:00'
+    completed_at: null
+    evidence:
+      - 'CODE_VERIFIED: read-only audit found _Ollama.complete reading resp.json()[message][content] without envelope classification at tgfarm/llm/client.py lines 740-773.'
+      - 'UNKNOWN: live Ollama behavior and remote provider availability; package remains offline-only.'
+    next_action: 'Start only after P54-C is integrated; write RED tests first and preserve shared envelope/breaker contracts.'

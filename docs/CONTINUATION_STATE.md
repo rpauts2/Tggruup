@@ -387,3 +387,20 @@ CI: run #43489547500 на `a7e6de8` — **GREEN** (Linux test + Windows, 4301 pa
   push or CI run was performed. These remain UNKNOWN.
 - Next action is one local commit containing P54-B and its test. Push and CI
   remain separate owner-directed actions.
+
+## Checkpoint 2026-12-19 - P54-C embedding envelope acceptance GREEN
+
+- P54-C is integrated offline. OpenAIEmbedder now classifies HTTP-200
+  structured/plain busy envelopes before reading data, retries busy responses
+  within the existing three-attempt budget, honors HTTP Retry-After before
+  JSON retry_after_s, and raises ProviderUnavailable for malformed or
+  non-busy 200 bodies. No vectors are fabricated on failure.
+- TDD evidence: RED 4 failed on the new envelope tests with KeyError(data);
+  focused GREEN 17 passed / 0 failed / 1.12s; broader LLM slice 39 passed /
+  0 failed / 22.49s. Final frozen full suite: 5173 passed, 0 failed, 33
+  skipped, 4 xfailed, 2 warnings in 528.18s; native exit 0.
+- Preflight compileall, Node syntax, secret scan, diff-check and queue check
+  passed. Queue is 100 tasks / 0 problems.
+- P54-D is queued for the next step: Ollama HTTP-200 busy/malformed envelope
+  handling. Live providers, production DB writes, publication, CI and remote
+  rollout remain UNKNOWN; no live action or push was performed.
