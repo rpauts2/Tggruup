@@ -418,6 +418,15 @@ class VkAdapter:
                 )
                 resp.raise_for_status()
             body = resp.json()
+            if not isinstance(body, dict):
+                return CrosspostResult(
+                    platform=self.platform,
+                    status="unknown",
+                    error=(
+                        "VK returned a malformed wall.post response without a verifiable "
+                        "post identifier. Reconcile the destination before retrying."
+                    ),
+                )
             if "error" in body:
                 error_body = body["error"]
                 try:
@@ -435,7 +444,30 @@ class VkAdapter:
                     status=error_status,
                     error=str(error_body)[:300],
                 )
-            post_id = str(body.get("response", {}).get("post_id", ""))
+            response_body = body.get("response")
+            if not isinstance(response_body, dict):
+                return CrosspostResult(
+                    platform=self.platform,
+                    status="unknown",
+                    error=(
+                        "VK returned no verifiable wall post identifier. The send may have "
+                        "succeeded; reconcile the destination before retrying."
+                    ),
+                )
+            try:
+                post_id_value = int(str(response_body.get("post_id", "")).strip())
+            except (TypeError, ValueError):
+                post_id_value = 0
+            if post_id_value <= 0:
+                return CrosspostResult(
+                    platform=self.platform,
+                    status="unknown",
+                    error=(
+                        "VK returned no verifiable wall post identifier. The send may have "
+                        "succeeded; reconcile the destination before retrying."
+                    ),
+                )
+            post_id = str(post_id_value)
             return CrosspostResult(
                 platform=self.platform,
                 status="posted",

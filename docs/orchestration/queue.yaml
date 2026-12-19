@@ -4457,3 +4457,70 @@ tasks:
       - 'TEST_VERIFIED: final frozen full suite 5204 passed/0 failed/33 skipped/4 xfailed/2 warnings/838.66s, native exit 0.'
       - 'UNKNOWN: live Telegram Bot API behavior, production DB, and remote publication remain unobserved.'
     next_action: 'P54-F integrated. Continue with a read-only audit for the next narrow seam; do not perform live calls or push without owner request.'
+  - id: P54-G
+    title: Fail closed on VK HTTP-200 success envelopes without a valid post id
+    description: "VK wall.post must not report a publication when HTTP 200 lacks a positive numeric response.post_id; ambiguous success is unknown and no canonical URL may be fabricated."
+    priority: high
+    category: reliability
+    status: INTEGRATED
+    owner_role: Integrations Engineer
+    owner_agent: crosspost_envelope_audit
+    base_sha: b1f0701
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/s9_growth/adapters.py
+      - tests/test_vk_adapter.py
+    depends_on: [P54-F]
+    blocked_by: []
+    p_refs: []
+    acceptance: "missing, zero, non-numeric, or negative VK response.post_id never returns posted; ambiguous HTTP-200 success returns unknown; no URL is created without a positive id; a positive id preserves posted, remote_id, and canonical VK wall URL; existing API errors and transport handling remain unchanged."
+    test_commands:
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_vk_adapter.py tests/test_vk_stats_failure_status.py"
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    started_at: '2026-12-19T23:50:00+03:00'
+    updated_at: '2026-12-20T00:20:00+03:00'
+    completed_at: '2026-12-20T00:20:00+03:00'
+    evidence:
+      - 'CODE_VERIFIED: read-only audit found VkAdapter.publish returned posted when response.post_id was absent.'
+      - 'TEST_VERIFIED: RED 4 failed/4 passed/1 warning/1.12s on malformed, missing, zero, negative and non-numeric post_id envelopes.'
+      - 'CODE_VERIFIED: VkAdapter validates response/body shape and requires a positive numeric post_id before posted; unknown retains no fabricated ID or URL.'
+      - 'TEST_VERIFIED: focused exact slice 20 passed/0 failed/1 warning/10.76s; broader VK/Horizon slice 31 passed/0 failed/1 warning/10.98s.'
+      - 'TEST_VERIFIED: full suite 5209 passed/0 failed/33 skipped/4 xfailed/2 warnings/899.38s, native exit 0.'
+      - 'UNKNOWN: live VK behavior, production DB/publication and remote rollout remain unobserved.'
+    next_action: 'P54-G integrated offline. Continue with P54-H WeChat publication URL proof; live rollout and push remain owner-gated.'
+  - id: P54-H
+    title: Fail closed on WeChat HTTP-200 publish responses without a canonical URL
+    description: "WeChat freepublish/get must not report posted unless publish_status is successful and the response contains a valid HTTPS article URL plus a non-empty article identifier; ambiguous success remains unknown."
+    priority: high
+    category: reliability
+    status: RUNNING
+    owner_role: Integrations Engineer
+    owner_agent: wechat_envelope_audit
+    base_sha: b1f0701
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/s9_growth/wechat.py
+      - tests/test_wechat_adapter.py
+    depends_on: [P54-G]
+    blocked_by: []
+    p_refs: []
+    acceptance: "missing or malformed article_id/article_url never returns posted; non-HTTPS or empty URL is unknown; ambiguous success retains provider identifiers for reconciliation; valid HTTPS URL and article id preserve posted; existing explicit API errors and transport handling remain unchanged."
+    test_commands:
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_wechat_adapter.py"
+    review_status: IN_PROGRESS
+    integration_status: RUNNING
+    retry_count: 0
+    attempt_limit: 2
+    started_at: '2026-12-20T00:20:00+03:00'
+    updated_at: '2026-12-20T00:20:00+03:00'
+    completed_at: null
+    evidence:
+      - 'CODE_VERIFIED: read-only audit found WeChat publish_status=0 path returns posted with missing or malformed article_url.'
+      - 'UNKNOWN: live WeChat API behavior and production publication remain unobserved.'
+    next_action: 'Write RED tests, implement the smallest fail-closed URL/ID validation, rerun focused and full acceptance suites, then update this card.'
+
