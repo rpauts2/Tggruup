@@ -390,6 +390,7 @@ async def _bot_admin_map() -> dict[int, bool]:
     """
     import httpx
 
+    from tgfarm.core.errors import ProviderRateLimited, ProviderUnavailable
     from tgfarm.core.settings import get_settings
 
     settings = get_settings()
@@ -407,11 +408,61 @@ async def _bot_admin_map() -> dict[int, bool]:
                     params={"chat_id": chat_id, "user_id": me},
                 )
                 data = resp.json()
-                status = (data.get("result") or {}).get("status", "")
+                _require_bot_api_ok("getChatMember", data)
+                result = data.get("result")
+                if not isinstance(result, dict) or not isinstance(result.get("status"), str):
+                    raise _telegram_bot_api_unavailable("getChatMember returned no member status")
+                status = result["status"]
                 ids[entity_id(chat_id)] = status in ("administrator", "creator")
+            except (ProviderRateLimited, ProviderUnavailable):
+                raise
             except Exception as exc:  # noqa: BLE001 - a missing permission is a report
                 log.info("getChatMember failed for %s: %s", chat_id, exc)
     return ids
+
+
+def _telegram_bot_api_unavailable(detail: str):
+    """Build a redacted typed failure for a malformed Bot API response."""
+    from tgfarm.core.errors import ProviderUnavailable
+    from tgfarm.core.security import redact_sensitive_text
+
+    return ProviderUnavailable(redact_sensitive_text(detail, limit=180))
+
+
+def _require_bot_api_ok(operation: str, data: object) -> None:
+    """Reject HTTP-200 Telegram envelopes that did not actually succeed.
+
+    Telegram's Bot API uses HTTP 200 for both successful and failed JSON
+    envelopes. Treating an error envelope as an empty result invents a bot id
+    of zero or marks a channel as not-admin, which poisons every later sync.
+    """
+    from tgfarm.core.errors import ProviderRateLimited
+    from tgfarm.core.security import redact_sensitive_text
+
+    if not isinstance(data, dict):
+        raise _telegram_bot_api_unavailable(f"Telegram {operation} returned malformed JSON")
+    if data.get("ok") is True:
+        return
+
+    raw_code = data.get("error_code")
+    try:
+        error_code = int(raw_code) if raw_code is not None else 0
+    except (TypeError, ValueError):
+        error_code = 0
+    description = redact_sensitive_text(data.get("description") or "request failed", limit=160)
+    parameters = data.get("parameters")
+    retry_after = None
+    if isinstance(parameters, dict):
+        try:
+            candidate = float(parameters.get("retry_after"))
+        except (TypeError, ValueError):
+            candidate = None
+        if candidate is not None and candidate >= 0:
+            retry_after = candidate
+    detail = f"Telegram {operation} failed ({error_code or 'unknown'}): {description}"
+    if error_code == 429 or retry_after is not None:
+        raise ProviderRateLimited(detail, retry_after=retry_after if retry_after is not None else 5.0)
+    raise _telegram_bot_api_unavailable(detail)
 
 
 def entity_id(api_chat_id: int) -> int:
@@ -438,7 +489,17 @@ async def _bot_id(token: str) -> int:
 
     async with httpx.AsyncClient(timeout=20.0) as client:
         resp = await client.get(f"https://api.telegram.org/bot{token}/getMe")
-        _bot_id_cache = int((resp.json().get("result") or {}).get("id", 0))
+        data = resp.json()
+        _require_bot_api_ok("getMe", data)
+        result = data.get("result") if isinstance(data, dict) else None
+        raw_id = result.get("id") if isinstance(result, dict) else None
+        try:
+            bot_id = int(raw_id)
+        except (TypeError, ValueError):
+            bot_id = 0
+        if bot_id <= 0:
+            raise _telegram_bot_api_unavailable("Telegram getMe returned no valid bot id")
+        _bot_id_cache = bot_id
     return _bot_id_cache
 
 

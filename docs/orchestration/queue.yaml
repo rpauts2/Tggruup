@@ -4423,3 +4423,37 @@ tasks:
       - 'CODE_VERIFIED: non-object JSON fails closed as ProviderUnavailable; busy exhaustion preserves ProviderBusy retry metadata; header Retry-After takes precedence over body retry_after_s.'
       - 'UNKNOWN: live image providers and remote availability; package remains offline-only.'
     next_action: 'P54-E integrated. Continue with a new read-only reliability audit; live rollout, CI and push remain owner-gated.'
+  - id: P54-F
+    title: Fail closed on Telegram Bot API HTTP-200 error envelopes
+    description: "Telegram Bot API getMe/getChatMember must not treat HTTP-200 ok:false envelopes as successful identity or permission responses; preserve failure visibility and retry metadata without inventing bot id 0 or bot_not_admin facts."
+    priority: high
+    category: reliability
+    status: INTEGRATED
+    owner_role: Integrations Engineer
+    owner_agent: coordinator
+    base_sha: dee5d4e
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/tg_sync.py
+      - tests/test_telegram_bot_api_envelope.py
+    depends_on: [P54-E]
+    blocked_by: []
+    p_refs: []
+    acceptance: "HTTP-200 ok:false or malformed Telegram Bot API responses raise a typed, redacted failure before mutating admin identity; getMe never caches zero; getChatMember does not mark a channel false on an unavailable/error envelope; retry_after from Telegram parameters is preserved for diagnostics; normal ok:true responses remain unchanged."
+    test_commands:
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_telegram_bot_api_envelope.py tests/test_channel_sync_job.py"
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    started_at: '2026-12-19T23:15:00+03:00'
+    updated_at: '2026-12-19T23:34:00+03:00'
+    completed_at: '2026-12-19T23:34:00+03:00'
+    evidence:
+      - 'TEST_VERIFIED: RED 4 failed/0 passed on the new Bot API envelope contracts; old code cached bot id 0, returned false admin state, or accepted malformed JSON.'
+      - 'CODE_VERIFIED: getMe/getChatMember now require ok:true, validate result identity/status, keep error details redacted, and propagate typed failures instead of inventing permission facts.'
+      - 'TEST_VERIFIED: focused integration slice 31 passed/0 failed/1 warning/1.44s.'
+      - 'TEST_VERIFIED: final frozen full suite 5204 passed/0 failed/33 skipped/4 xfailed/2 warnings/838.66s, native exit 0.'
+      - 'UNKNOWN: live Telegram Bot API behavior, production DB, and remote publication remain unobserved.'
+    next_action: 'P54-F integrated. Continue with a read-only audit for the next narrow seam; do not perform live calls or push without owner request.'

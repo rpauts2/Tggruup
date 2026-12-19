@@ -431,3 +431,19 @@ CI: run #43489547500 на `a7e6de8` — **GREEN** (Linux test + Windows, 4301 pa
   2 warnings in 514.25s; native exit 0. Live image providers remain UNKNOWN.
 - Queue remains 101 tasks, now with P54-D and P54-E integrated. No production
   DB, live call, publication, restart, CI or push was performed.
+
+## Checkpoint 2026-12-19 - P54-F Telegram Bot API envelope acceptance GREEN
+
+- P54-F is integrated offline. tg_sync._bot_id and _bot_admin_map now fail
+  closed on HTTP-200 ok:false, malformed, or incomplete Telegram Bot API
+  responses. getMe never caches zero; getChatMember never turns an API
+  error into bot_not_admin. Telegram parameters.retry_after is preserved
+  in typed rate-limit failures, and provider text is redacted.
+- TDD evidence: RED 4 failed / 0 passed; focused GREEN 31 passed / 0 failed /
+  1 warning / 1.44s. Final frozen full suite: 5204 passed, 0 failed, 33
+  skipped, 4 xfailed, 2 warnings in 838.66s; native exit 0.
+- Preflight compileall, JS syntax, queue check (102 / 0), secret scan and
+  diff-check passed.
+- No production DB, live Telegram call, publication, process restart, CI or push
+  was performed. These remain UNKNOWN or owner-gated.
+- Next: read-only audit for the next narrow reliability seam.
