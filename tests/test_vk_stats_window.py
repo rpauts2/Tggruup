@@ -122,7 +122,7 @@ def test_scanned_counts_the_window_while_attributable_counts_the_backlog(monkeyp
         captured.append(list(ids))
         return [
             {
-                "id": 901,
+                "id": 901, "owner_id": -234474988,
                 "views": {"count": 5},
                 "likes": {"count": 1},
                 "comments": {"count": 0},

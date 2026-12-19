@@ -44,6 +44,7 @@ def _seed_posts(count=1):
             ))
             session.add(CrosspostLog(
                 post_public_id=public_id, platform="vk", status="posted", remote_id=str(remote),
+                url=f"https://vk.com/wall-123_{remote}",
                 created_at=now - timedelta(microseconds=count - remote),
             ))
 
@@ -103,7 +104,7 @@ def test_partial_fetch_failure_keeps_collected_snapshots(monkeypatch, fail_first
             raise httpx.ReadTimeout("response timed out")
         remote = int(ids[0].rsplit("_", 1)[1])
         return [{
-            "id": remote, "views": {"count": 120}, "likes": {"count": 3},
+            "id": remote, "owner_id": -123, "views": {"count": 120}, "likes": {"count": 3},
             "comments": {"count": 2}, "reposts": {"count": 1},
         }]
 
@@ -177,7 +178,7 @@ def test_error_27_after_collection_keeps_partial_counters(monkeypatch):
         if len(calls) == 1:
             remote = int(ids[0].rsplit("_", 1)[1])
             return [
-                {"id": remote, "views": {"count": 120}, "likes": {"count": 3},
+                {"id": remote, "owner_id": -123, "views": {"count": 120}, "likes": {"count": 3},
                  "comments": {"count": 2}, "reposts": {"count": 1}},
                 {"id": 999, "views": {"count": 100}},
             ]

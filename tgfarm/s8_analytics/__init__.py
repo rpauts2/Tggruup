@@ -702,6 +702,74 @@ def record_post_stat(
         return True
 
 
+def record_known_post_stat(
+    post_public_id: str,
+    *,
+    platform: str,
+    collector: str,
+    material_key: str,
+    observed_day: str,
+    observed_at: datetime | None = None,
+    impressions: int = 0,
+    opens: int = 0,
+    views: int = 0,
+    reactions: int = 0,
+    comments: int = 0,
+    forwards: int = 0,
+) -> str:
+    """Upsert one trusted platform snapshot without reassigning its material."""
+    with session_scope() as session:
+        stamp = observed_at or datetime.now(UTC)
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=UTC)
+        else:
+            stamp = stamp.astimezone(UTC)
+        if observed_day != stamp.date().isoformat():
+            return "invalid_day"
+        post = session.execute(
+            select(PostRow).where(PostRow.public_id == post_public_id)
+        ).scalar_one_or_none()
+        if post is None:
+            return "missing"
+        if post.status != "published":
+            return "unpublished"
+        owners = list(session.execute(
+            select(PostStat.post_id).where(
+                PostStat.platform == platform,
+                PostStat.material_key == material_key,
+            ).distinct()
+        ).scalars())
+        if any(owner != post.id for owner in owners):
+            return "conflict"
+        row = session.execute(
+            select(PostStat).where(
+                PostStat.platform == platform,
+                PostStat.material_key == material_key,
+                PostStat.collector == collector,
+                PostStat.observed_day == observed_day,
+            ).order_by(PostStat.collected_at.desc(), PostStat.id.desc()).limit(1)
+        ).scalar_one_or_none()
+        if row is None:
+            row = PostStat(
+                post_id=post.id,
+                platform=platform,
+                collector=collector,
+                material_key=material_key,
+                observed_day=observed_day,
+            )
+            session.add(row)
+        elif row.post_id != post.id:
+            return "conflict"
+        before = (
+            row.impressions, row.opens, row.views,
+            row.reactions, row.comments, row.forwards,
+        )
+        values = (impressions, opens, views, reactions, comments, forwards)
+        row.impressions, row.opens, row.views, row.reactions, row.comments, row.forwards = values
+        row.collected_at = stamp
+        return "unchanged" if before == values else "saved"
+
+
 async def run() -> dict[str, Any]:
     from tgfarm.core.settings import get_settings
 

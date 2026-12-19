@@ -726,10 +726,16 @@ def _journal_id_index(session) -> tuple[dict[str, str], dict[str, str]]:
     ).scalars():
         if not row.post_public_id:
             continue
+        post = session.execute(
+            select(PostRow).where(PostRow.public_id == row.post_public_id)
+        ).scalar_one_or_none()
+        if post is None:
+            continue
         verified_url = _verified_material_url("dzen", row.url)
         if verified_url is None:
             continue
-        by_url[_normalise_url(verified_url)] = row.post_public_id
+        normalised_url = _normalise_url(verified_url)
+        by_url[normalised_url] = row.post_public_id
         from_url = _remote_from_url(verified_url)
         if from_url:
             by_remote[from_url] = row.post_public_id
@@ -737,6 +743,74 @@ def _journal_id_index(session) -> tuple[dict[str, str], dict[str, str]]:
         if ref and ref == from_url:
             by_remote[ref] = row.post_public_id
     return by_remote, by_url
+
+
+def _record_known_snapshot(
+    session,
+    post: PostRow,
+    *,
+    material_key: str,
+    values: tuple[int, int, int, int, int, int],
+    observed_day: str,
+    observed_at: datetime | None = None,
+) -> tuple[str, PostStat | None]:
+    """Upsert one trusted Dzen snapshot, refusing global owner collisions."""
+    stamp = observed_at or datetime.now(UTC)
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=UTC)
+    else:
+        stamp = stamp.astimezone(UTC)
+    if observed_day != stamp.date().isoformat():
+        return "invalid_day", None
+    owners = list(session.execute(
+        select(PostStat.post_id).where(
+            PostStat.platform == "dzen",
+            PostStat.material_key == material_key,
+        ).distinct()
+    ).scalars())
+    if any(owner != post.id for owner in owners):
+        return "conflict", None
+    row = session.execute(
+        select(PostStat).where(
+            PostStat.platform == "dzen",
+            PostStat.material_key == material_key,
+            PostStat.collector == "dzen_studio_v1",
+            PostStat.observed_day == observed_day,
+        ).order_by(desc(PostStat.collected_at), desc(PostStat.id)).limit(1)
+    ).scalar_one_or_none()
+    if row is None:
+        row = PostStat(
+            post_id=post.id, platform="dzen", collector="dzen_studio_v1",
+            material_key=material_key, observed_day=observed_day,
+        )
+        session.add(row)
+    elif row.post_id != post.id:
+        return "conflict", None
+    before = (row.impressions, row.opens, row.views, row.reactions, row.comments, row.forwards)
+    row.impressions, row.opens, row.views, row.reactions, row.comments, row.forwards = values
+    row.collected_at = stamp
+    return ("unchanged" if before == values else "saved"), row
+
+
+def _receipt_owners(session, verified_url: str) -> set[str]:
+    """Published Post owners carrying one canonical Dzen material URL."""
+    from tgfarm.s8_analytics.formats import _verified_material_url
+
+    owners: set[str] = set()
+    for row in session.execute(
+        select(CrosspostLog).where(
+            CrosspostLog.platform == "dzen",
+            CrosspostLog.status != "dry_run",
+        )
+    ).scalars():
+        if _verified_material_url("dzen", row.url) != verified_url:
+            continue
+        post = session.execute(
+            select(PostRow).where(PostRow.public_id == row.post_public_id)
+        ).scalar_one_or_none()
+        if post is not None and post.status == "published":
+            owners.add(post.public_id)
+    return owners
 
 
 def _remember_remote_id(session, public_id: str, remote_key: str, url: str | None) -> bool:
@@ -791,13 +865,18 @@ def record_publication_metrics(items: list[DzenPublicationMetrics]) -> dict[str,
                 unmatched.append(_unmatched_sample(item, "unverified_material_url"))
                 continue
             remote_key = _remote_from_url(verified_url) or ""
+            if len(_receipt_owners(session, verified_url)) > 1:
+                unmatched.append(_unmatched_sample(item, "material_ownership_conflict"))
+                continue
             public_id = by_remote.get(remote_key) if remote_key else None
+            matched_exactly = public_id is not None
             if public_id:
                 by_id += 1
             else:
                 public_id = by_url.get(_normalise_url(verified_url))
                 if public_id:
                     by_url_hit += 1
+                    matched_exactly = True
             if not public_id and item.title:
                 key = _normalise_title(item.title)
                 candidates: list[str] = []
@@ -816,44 +895,54 @@ def record_publication_metrics(items: list[DzenPublicationMetrics]) -> dict[str,
             if not public_id:
                 unmatched.append(_unmatched_sample(item, "headline_not_attributable"))
                 continue
-            # A title match is the last guess we are willing to make: the id we
-            # just proved belongs here is stored so the next run matches exactly.
-            if remote_key and _remember_remote_id(session, public_id, remote_key, verified_url):
-                ids_stored += 1
             post = session.execute(
                 select(PostRow).where(PostRow.public_id == public_id)
             ).scalar_one_or_none()
             if post is None:
                 unmatched.append(_unmatched_sample(item, "log_points_at_missing_post"))
                 continue
-            latest = session.execute(
-                select(PostStat)
-                .where(PostStat.post_id == post.id)
-                .order_by(desc(PostStat.collected_at))
-                .limit(1)
-            ).scalar_one_or_none()
             values = (item.impressions, item.opens, item.views, item.reactions, item.comments, item.forwards)
+            if matched_exactly:
+                # Only an exact receipt may establish trusted provenance. A
+                # missing id on a second journal row can be filled because the
+                # material URL itself already proved the same receipt.
+                if remote_key and _remember_remote_id(session, public_id, remote_key, verified_url):
+                    ids_stored += 1
+                observed_at = datetime.now(UTC)
+                outcome, _row = _record_known_snapshot(
+                    session, post, material_key=verified_url, values=values,
+                    observed_day=observed_at.date().isoformat(), observed_at=observed_at,
+                )
+                if outcome == "conflict":
+                    unmatched.append(_unmatched_sample(item, "material_ownership_conflict"))
+                elif outcome == "invalid_day":
+                    unmatched.append(_unmatched_sample(item, "observation_day_changed"))
+                elif outcome == "unpublished":
+                    unmatched.append(_unmatched_sample(item, "post_not_published"))
+                elif outcome == "unchanged":
+                    unchanged += 1
+                else:
+                    saved += 1
+                continue
+
+            # A headline match is useful for a legacy display, but it is not an
+            # observation of a known Dzen material. Keep the snapshot explicitly
+            # legacy and never mutate the publish journal from this path.
+            latest = session.execute(
+                select(PostStat).where(PostStat.post_id == post.id)
+                .order_by(desc(PostStat.collected_at), desc(PostStat.id)).limit(1)
+            ).scalar_one_or_none()
             if latest and (
-                latest.impressions,
-                latest.opens,
-                latest.views,
-                latest.reactions,
-                latest.comments,
-                latest.forwards,
+                latest.impressions, latest.opens, latest.views, latest.reactions,
+                latest.comments, latest.forwards,
             ) == values:
                 unchanged += 1
                 continue
-            session.add(
-                PostStat(
-                    post_id=post.id,
-                    impressions=item.impressions,
-                    opens=item.opens,
-                    views=item.views,
-                    reactions=item.reactions,
-                    comments=item.comments,
-                    forwards=item.forwards,
-                )
-            )
+            session.add(PostStat(
+                post_id=post.id, impressions=item.impressions, opens=item.opens,
+                views=item.views, reactions=item.reactions, comments=item.comments,
+                forwards=item.forwards,
+            ))
             saved += 1
     return {
         "saved": saved,

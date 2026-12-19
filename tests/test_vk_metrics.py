@@ -80,7 +80,7 @@ def test_metrics_are_recorded(monkeypatch):
         captured.append(list(ids))
         return [
             {
-                "id": 406,
+                "id": 406, "owner_id": -234474988,
                 "views": {"count": 1200},
                 "likes": {"count": 42},
                 "comments": {"count": 7},
