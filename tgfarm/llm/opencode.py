@@ -17,12 +17,20 @@ from __future__ import annotations
 import json
 import time
 
-from tgfarm.core.errors import ProviderRateLimited, ProviderUnavailable
+from tgfarm.core.errors import ProviderBusy, ProviderRateLimited, ProviderUnavailable
 from tgfarm.core.logging import get_logger
 from tgfarm.core.ratelimit import RATE
 from tgfarm.core.settings import get_settings
 from tgfarm.llm import resilience as res
-from tgfarm.llm.client import _Provider, _request_timeout, record_stat
+from tgfarm.llm.client import (
+    _Provider,
+    _envelope_error,
+    _envelope_failure,
+    _envelope_retry_after,
+    _request_timeout,
+    _retry_after,
+    record_stat,
+)
 from tgfarm.llm.extract import extract_json
 
 log = get_logger(__name__)
@@ -235,7 +243,27 @@ class OpenCodeZen(_Provider):
                 f"zen {resp.status_code} for {model}: {resp.text[:200]}"
             )
 
-        text = self._extract(resp.json(), family)
+        data = resp.json()
+        envelope = _envelope_error(data)
+        if envelope is not None:
+            code, message = envelope
+            header_wait = _retry_after(resp, default=None)
+            wait = header_wait if header_wait is not None else _envelope_retry_after(data)
+            failure = _envelope_failure(code, message, wait)
+            record_stat(
+                self.name,
+                "envelope_busy" if isinstance(failure, ProviderBusy) else "envelope_error",
+            )
+            raise failure
+
+        text = self._extract(data, family)
+        if not text or not text.strip():
+            # A successful transport with no usable content is still a failed
+            # generation. Returning an empty string would make the outer client
+            # mark this provider call as a successful model response and skip
+            # its retry/failover path.
+            record_stat(self.name, "malformed_200")
+            raise ProviderUnavailable(f"zen: 200 without usable content for {model}")
         record_stat(self.name, "tokens_out", float(len(text) / 3.6))
         return text
 

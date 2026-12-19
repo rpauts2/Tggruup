@@ -4285,3 +4285,37 @@ tasks:
       - 'CODE_VERIFIED: OpenAI and Anthropic envelope paths prefer HTTP Retry-After, then JSON retry_after_s/retry_after; busy wording maps to ProviderBusy and the existing outer loop preserves breaker exclusion and bounded waits.'
       - 'TEST_VERIFIED: final frozen full suite 5161 passed/0 failed/33 skipped/4 xfailed/2 warnings/579.27s, native exit 0.'
     next_action: 'P54-A integrated. Push/CI remains owner-requested; no live provider or publication action was performed.'
+
+  - id: P54-B
+    title: Reject OpenCode HTTP-200 busy and empty envelopes
+    description: "OpenCodeZen classifies HTTP-200 error envelopes before extraction so upstream busy responses retry and empty bodies never count as successful model generations."
+    priority: high
+    category: reliability
+    status: INTEGRATED
+    owner_role: AI / LLM Engineer
+    owner_agent: coordinator
+    base_sha: 6b3df00
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/llm/opencode.py
+      - tests/test_opencode_zen_envelope.py
+    depends_on: [P54-A]
+    blocked_by: []
+    p_refs: []
+    acceptance: "OpenCode HTTP-200 structured or plain busy envelopes raise ProviderBusy with a bounded retry delay, empty/non-content 200 responses raise ProviderUnavailable, normal payload extraction remains unchanged, and existing >=500 behavior remains unchanged. Busy errors must remain excluded from breaker failures when exercised through LLMClient."
+    test_commands:
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_opencode_zen_envelope.py tests/test_opencode_zen.py tests/test_llm_busy_retry_contract.py tests/test_llm_busy_not_a_breaker_failure.py"
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    started_at: '2026-12-19T17:45:00+03:00'
+    updated_at: '2026-12-19T17:59:45+03:00'
+    completed_at: '2026-12-19T17:59:45+03:00'
+    evidence:
+      - 'CODE_VERIFIED: OpenCodeZen.complete now uses the shared envelope and retry helpers before extraction and rejects empty content.'
+      - 'TEST_VERIFIED: RED 4 failed/2 passed/3.36s; focused GREEN 55 passed/0 failed/13.60s, including the OpenCodeZen to LLMClient seam.'
+      - 'TEST_VERIFIED: preflight compileall, node syntax, secret scan, diff-check all exit 0; queue 98/0.'
+      - 'TEST_VERIFIED: full suite 5167 passed/0 failed/33 skipped/4 xfailed/2 warnings in 678.16s, native exit 0.'
+    next_action: 'Commit the accepted P54-B change locally. Push and CI remain separate because no push was requested in this turn.'

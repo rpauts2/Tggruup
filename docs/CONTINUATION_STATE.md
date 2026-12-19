@@ -369,3 +369,21 @@ CI: run #43489547500 на `a7e6de8` — **GREEN** (Linux test + Windows, 4301 pa
 - Live collection, production DB writes, concurrent mutation stress, native GUI
   behavior and remote publication remain UNKNOWN. Queue remains 97 tasks / 0
   problems; no production or live operation was performed.
+
+
+## Checkpoint 2026-12-19 - P54-B OpenCode envelope acceptance GREEN
+
+- P54-B is integrated offline. OpenCodeZen.complete checks shared HTTP-200
+  envelope signals before family extraction, maps busy responses to
+  ProviderBusy, honors body retry_after_s, and rejects empty content as
+  ProviderUnavailable.
+- RED focused contract was 4 failed / 2 passed / 3.36s. GREEN focused suite was
+  55 passed / 0 failed / 13.60s.
+- Full acceptance rerun completed with 5167 passed, 0 failed, 33 skipped, 4
+  xfailed, 2 warnings in 678.16s. Native exit code was 0.
+- Preflight compileall, Node syntax, secret scan, diff check and queue check
+  passed. Queue is 98 tasks / 0 problems.
+- No live OpenCode call, production DB access, publication, process restart,
+  push or CI run was performed. These remain UNKNOWN.
+- Next action is one local commit containing P54-B and its test. Push and CI
+  remain separate owner-directed actions.
