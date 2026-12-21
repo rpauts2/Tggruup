@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from urllib.parse import parse_qs
 
 import httpx
+import pytest
 
 from tgfarm.core.schemas import CrosspostPayload
 from tgfarm.s9_growth import adapters
@@ -123,7 +124,16 @@ def test_reddit_adapter_caches_oauth_token_across_posts(monkeypatch):
             json={
                 "json": {
                     "errors": [],
-                    "data": {"url": "https://www.reddit.com/r/learnpython/comments/a1/"},
+                    "data": {
+                        "things": [{
+                            "kind": "t3",
+                            "data": {
+                                "id": "a1",
+                                "name": "t3_a1",
+                                "permalink": "/r/learnpython/comments/a1/post_title/",
+                            },
+                        }],
+                    },
                 }
             },
             request=request,
@@ -146,6 +156,76 @@ def test_reddit_adapter_caches_oauth_token_across_posts(monkeypatch):
     asyncio.run(run_two_posts())
     assert token_requests == 1
     assert post_requests == 2
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {
+            "json": {
+                "errors": [],
+                "data": {"url": "https://evil.example/r/learnpython/comments/abc123/post/"},
+            }
+        },
+        {
+            "json": {
+                "errors": [],
+                "data": {
+                    "id": "abc123",
+                    "url": "https://www.reddit.com.evil.example/r/learnpython/comments/abc123/post/",
+                },
+            }
+        },
+        {
+            "json": {
+                "errors": [],
+                "data": {
+                    "id": "abc123",
+                    "url": "https://www.reddit.com/r/other/comments/abc123/post/",
+                },
+            }
+        },
+        {
+            "json": {
+                "errors": [],
+                "data": {"id": "abc123"},
+            }
+        },
+        {"json": {"errors": [], "data": []}},
+        [],
+        {
+            "json": {
+                "errors": [],
+                "data": {
+                    "things": [{
+                        "kind": "t3",
+                        "data": {
+                            "id": "abc123",
+                            "permalink": "https://evil.example/r/learnpython/comments/abc123/post/",
+                        },
+                    }],
+                },
+            }
+        },
+    ],
+)
+def test_reddit_adapter_requires_canonical_permalink_and_submission_identity(monkeypatch, payload):
+    monkeypatch.setattr(adapters, "get_settings", _reddit_settings)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url == "https://www.reddit.com/api/v1/access_token":
+            return _token_response(request)
+        return httpx.Response(200, json=payload, request=request)
+
+    _mock_httpx(monkeypatch, handler)
+    result = asyncio.run(
+        adapters.RedditAdapter().publish(
+            CrosspostPayload(platform="reddit", title="A title", text="A useful body")
+        )
+    )
+
+    assert result.status == "unknown"
+    assert result.url is None
 
 
 def test_reddit_adapter_treats_subreddit_rejection_as_permanent(monkeypatch):

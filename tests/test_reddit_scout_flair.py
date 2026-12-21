@@ -406,7 +406,7 @@ def test_reddit_adapter_omits_flair_when_none_selected(monkeypatch):
         seen.update(fields)
         return httpx.Response(
             200,
-            json={"json": {"errors": [], "data": {"things": [{"kind": "t3", "data": {"id": "xyz"}}]}}},
+            json={"json": {"errors": [], "data": {"things": [{"kind": "t3", "data": {"id": "xyz", "name": "t3_xyz", "permalink": "/r/learnpython/comments/xyz/t/"}}]}}},
             request=request,
         )
 

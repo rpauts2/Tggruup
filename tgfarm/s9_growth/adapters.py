@@ -938,26 +938,71 @@ class RedditAdapter:
                 error=f"{error_code}: {detail}"[:300],
             )
 
-        data = result_body.get("data") or {}
-        things = data.get("things") or []
+        data = result_body.get("data")
+        data = data if isinstance(data, dict) else {}
+        things = data.get("things")
+        things = things if isinstance(things, list) else []
         submitted = things[0].get("data") if things and isinstance(things[0], dict) else {}
         submitted = submitted if isinstance(submitted, dict) else {}
-        remote_id = str(submitted.get("id") or submitted.get("name") or data.get("id") or "") or None
-        permalink = submitted.get("permalink") or data.get("url")
-        if isinstance(permalink, str) and permalink.startswith("/"):
-            permalink = f"https://www.reddit.com{permalink}"
-        url = (
-            permalink
-            if isinstance(permalink, str) and permalink.startswith(("https://", "http://"))
-            else None
-        )
+        raw_id = submitted.get("id") or data.get("id")
+        raw_name = submitted.get("name") or data.get("name")
+        remote_id = str(raw_id or "").strip().lower()
+        name = str(raw_name or "").strip().lower()
+        if not remote_id and re.fullmatch(r"t3_[0-9a-z]+", name):
+            remote_id = name[3:]
+        if not re.fullmatch(r"[0-9a-z]+", remote_id):
+            remote_id = ""
+        if name and name != f"t3_{remote_id}":
+            remote_id = ""
 
-        if not remote_id and not url:
+        permalink = submitted.get("permalink")
+        if not permalink:
+            permalink = data.get("url")
+        url = None
+        if isinstance(permalink, str) and remote_id:
+            from urllib.parse import urlsplit
+
+            try:
+                parsed = urlsplit(permalink.strip())
+                if parsed.scheme or parsed.netloc:
+                    host = (parsed.hostname or "").lower()
+                    port = parsed.port
+                    valid_host = (
+                        parsed.scheme == "https"
+                        and host in {"reddit.com", "www.reddit.com", "old.reddit.com"}
+                        and parsed.username is None
+                        and parsed.password is None
+                        and port in {None, 443}
+                    )
+                else:
+                    valid_host = not permalink.strip().startswith("//")
+                permalink_path = re.fullmatch(
+                    rf"/r/{re.escape(subreddit)}/comments/([0-9a-z]+)(?:/[A-Za-z0-9_-]+)?/?",
+                    parsed.path,
+                    flags=re.IGNORECASE,
+                )
+                if (
+                    valid_host
+                    and permalink_path
+                    and permalink_path.group(1).lower() == remote_id
+                    and not parsed.query
+                    and not parsed.fragment
+                ):
+                    url = (
+                        permalink.strip()
+                        if parsed.scheme == "https"
+                        else f"https://www.reddit.com{parsed.path}"
+                    )
+            except ValueError:
+                url = None
+
+        if not remote_id or not url:
             # A success-shaped but unidentifiable response is not proof that
             # nothing was posted. S9 will mark it unknown and block auto-retry.
             return CrosspostResult(
                 platform=self.platform,
                 status="unknown",
+                remote_id=remote_id or None,
                 error="Reddit returned no post identifier; verify the subreddit before retrying.",
             )
         return CrosspostResult(

@@ -510,3 +510,22 @@ process restart, production write, CI or push was performed.
   performed.
 - Next step: one read-only audit of the next narrow reliability seam. Reuse the
   working protocol and do not rerun the full suite until product code changes.
+
+## Checkpoint 2026-12-21 - P54-J Reddit evidence acceptance GREEN
+
+- P54-J is integrated offline on top of `20a065f`. Reddit submit success now
+  needs consistent post `id`/`t3_<id>` evidence and a canonical permalink for
+  the selected subreddit. Arbitrary hosts, mismatched paths, URL-only success,
+  malformed envelopes and missing identity return `unknown` without a URL.
+- RED was 5 failed / 12 passed / 6.02s. Focused adapter GREEN was 17 passed /
+  0 failed / 1.14s. The first full suite found one legacy URL-less test fixture
+  in `tests/test_reddit_scout_flair.py`; it was corrected to a canonical
+  `id`/`name`/`permalink` response. Adapter plus scout slice was 29 passed /
+  0 failed / 3.45s.
+- Final frozen full suite: 5244 passed, 0 failed, 33 skipped, 4 xfailed,
+  2 warnings in 1015.08s. Native exit 0. Preflight passed with queue 106/0.
+- Live Reddit behavior, production DB/publication, CI for this dirty tree and
+  remote push remain UNKNOWN. No live call, publication, restart or push was
+  performed.
+- Next step: parallel read-only audits of disjoint platform adapters, then
+  register implementation waves with non-overlapping ownership.

@@ -4565,3 +4565,42 @@ tasks:
       - 'UNKNOWN: live Bluesky API behavior and remote publication remain unobserved.'
     next_action: 'P54-I integrated offline. Continue with the next read-only reliability audit; keep live rollout, CI and push owner-gated.'
 
+  - id: P54-J
+    title: Fail closed on Reddit HTTP-200 submit envelopes without canonical post evidence
+    description: "Reddit submit responses must not be treated as posted based on an arbitrary HTTP(S) URL; validate a canonical Reddit permalink and submission identity before reporting success."
+    priority: high
+    category: reliability
+    status: INTEGRATED
+    owner_role: Integrations Engineer
+    owner_agent: reddit_envelope_fix
+    base_sha: 20a065f
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/s9_growth/adapters.py
+      - tests/test_reddit_adapter.py
+      - tests/test_reddit_scout_flair.py
+    depends_on: [P54-I]
+    blocked_by: []
+    p_refs: []
+    acceptance: "spoofed and malformed HTTP(S) URL success envelopes never return posted; only supported canonical Reddit destinations can produce posted; official id/name/permalink envelopes remain posted; URL-only responses are unknown; explicit API errors and transport handling remain unchanged."
+    test_commands:
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_reddit_adapter.py"
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_reddit_scout_flair.py"
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    started_at: '2026-12-21T17:35:00+03:00'
+    updated_at: '2026-12-21T19:16:00+03:00'
+    completed_at: '2026-12-21T19:16:00+03:00'
+    evidence:
+      - 'CODE_VERIFIED: read-only audit found RedditAdapter trusts arbitrary HTTP(S) data.url as posted when id/name is absent.'
+      - 'DOCUMENTED_ONLY: Reddit official API documentation exposes POST /api/submit; exact response identity validation remains to be checked against current adapter contract.'
+      - 'TEST_VERIFIED: full-suite regression found one stale URL-less scout fixture; it was updated to the official id/name/permalink envelope before rerun.'
+      - 'TEST_VERIFIED: focused adapter+scout slice 29 passed/0 failed/3.45s.'
+      - 'TEST_VERIFIED: frozen full suite 5244 passed/0 failed/33 skipped/4 xfailed/2 warnings/1015.08s, native exit 0.'
+      - 'TEST_VERIFIED: compileall, Node syntax, queue_check 106/0, secret scan and diff check passed.'
+      - 'UNKNOWN: live Reddit API behavior and remote publication remain unobserved.'
+    next_action: 'P54-J integrated offline. Continue with parallel read-only audits of disjoint platform adapters; keep live rollout, CI and push owner-gated.'
+
