@@ -4497,10 +4497,10 @@ tasks:
     description: "WeChat freepublish/get must not report posted unless publish_status is successful and the response contains a valid HTTPS article URL plus a non-empty article identifier; ambiguous success remains unknown."
     priority: high
     category: reliability
-    status: RUNNING
+    status: INTEGRATED
     owner_role: Integrations Engineer
     owner_agent: wechat_envelope_audit
-    base_sha: b1f0701
+    base_sha: 72aaa77
     worktree: .
     branch: main
     allowed_paths:
@@ -4512,15 +4512,19 @@ tasks:
     acceptance: "missing or malformed article_id/article_url never returns posted; non-HTTPS or empty URL is unknown; ambiguous success retains provider identifiers for reconciliation; valid HTTPS URL and article id preserve posted; existing explicit API errors and transport handling remain unchanged."
     test_commands:
       - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_wechat_adapter.py"
-    review_status: IN_PROGRESS
-    integration_status: RUNNING
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: INTEGRATED
     retry_count: 0
     attempt_limit: 2
     started_at: '2026-12-20T00:20:00+03:00'
-    updated_at: '2026-12-20T00:20:00+03:00'
-    completed_at: null
+    updated_at: '2026-12-21T12:45:00+03:00'
+    completed_at: '2026-12-21T12:45:00+03:00'
     evidence:
-      - 'CODE_VERIFIED: read-only audit found WeChat publish_status=0 path returns posted with missing or malformed article_url.'
-      - 'UNKNOWN: live WeChat API behavior and production publication remain unobserved.'
-    next_action: 'Write RED tests, implement the smallest fail-closed URL/ID validation, rerun focused and full acceptance suites, then update this card.'
+      - 'CODE_VERIFIED: freepublish/get now reads article_id from the response root and article_url from article_detail.item[0], then requires exact mp.weixin.qq.com HTTPS URL shape without userinfo, spoofed hosts, extra path segments or fragments.'
+      - 'TEST_VERIFIED: RED 3 failed/26 passed/1.50s on the initial adversarial URL and root-ID contracts; after fixture correction and implementation, the exact adapter slice passed 30/0/2.09s.'
+      - 'TEST_VERIFIED: WeChat adapter plus crosspost seam slice passed 32/0/7 deselected/2.56s.'
+      - 'TEST_VERIFIED: compileall, Node syntax, queue_check 104/0, secret scan and git diff --check passed.'
+      - 'TEST_VERIFIED: final frozen full suite 5229 passed/0 failed/33 skipped/4 xfailed/2 warnings/721.07s, native exit 0.'
+      - 'UNKNOWN: live WeChat API behavior, production DB/publication and remote rollout remain unobserved.'
+    next_action: 'P54-H integrated offline. Continue with the next read-only reliability audit; keep live rollout, CI and push owner-gated.'
 

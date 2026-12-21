@@ -73,8 +73,8 @@ async def test_wechat_creates_article_and_confirms_published_status(monkeypatch,
         FakeResponse({'media_id': 'cover-media-id'}),
         FakeResponse({'media_id': 'draft-media-id'}),
         FakeResponse({'publish_id': 'publish-job-id'}),
-        FakeResponse({'publish_status': 0, 'article_detail': {'item': [
-            {'article_id': 'article-1', 'article_url': 'https://mp.weixin.qq.com/s/article-1'}
+        FakeResponse({'publish_status': 0, 'article_id': 'article-1', 'article_detail': {'item': [
+            {'idx': 1, 'article_url': 'https://mp.weixin.qq.com/s/article-1'}
         ]}}),
     ])
     adapter = WeChatOfficialAccountAdapter()
@@ -227,3 +227,227 @@ async def test_wechat_a_real_rejection_stays_permanent(monkeypatch, tmp_path):
     result = await WeChatOfficialAccountAdapter().publish(_payload(_cover(tmp_path)))
 
     assert result.status == 'permanent'
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('status_payload', 'expected_remote_id'),
+    [
+        (
+            {'publish_status': 0, 'article_detail': {'item': [{}]}},
+            'publish-job-id',
+        ),
+        (
+            {'publish_status': 0, 'article_id': 'article-1', 'article_detail': {'item': [
+                {'idx': 1, 'article_url': ''},
+            ]}},
+            'article-1',
+        ),
+        (
+            {'publish_status': 0, 'article_id': 'article-1', 'article_detail': {'item': [
+                {'idx': 1, 'article_url': 'http://mp.weixin.qq.com/s/article-1'},
+            ]}},
+            'article-1',
+        ),
+        (
+            {'publish_status': 0, 'article_id': 'article-1', 'article_detail': {'item': [
+                {'idx': 1, 'article_url': 'https://mp.weixin.qq.com'},
+            ]}},
+            'article-1',
+        ),
+        (
+            {'publish_status': 0, 'article_detail': {'item': [
+                {'article_id': 'nested-id', 'article_url': 'https://mp.weixin.qq.com/s/article-1'},
+            ]}},
+            'publish-job-id',
+        ),
+    ],
+)
+async def test_wechat_does_not_confirm_published_without_article_identity_and_url(
+    monkeypatch, tmp_path, status_payload, expected_remote_id
+):
+    from tgfarm.s9_growth.wechat import WeChatOfficialAccountAdapter
+
+    _install(monkeypatch, [
+        FakeResponse({'access_token': 'access-token', 'expires_in': 7200}),
+        FakeResponse({'media_id': 'cover-media-id'}),
+        FakeResponse({'media_id': 'draft-media-id'}),
+        FakeResponse({'publish_id': 'publish-job-id'}),
+        FakeResponse(status_payload),
+    ])
+    adapter = WeChatOfficialAccountAdapter()
+    adapter.poll_delay_seconds = 0
+
+    result = await adapter.publish(_payload(_cover(tmp_path)))
+
+    assert result.status == 'unknown'
+    assert result.remote_id == expected_remote_id
+    assert result.url is None
+
+
+@pytest.mark.asyncio
+async def test_wechat_requires_canonical_https_article_url_for_posted(monkeypatch, tmp_path):
+    from tgfarm.s9_growth.wechat import WeChatOfficialAccountAdapter
+
+    wechat = _install(monkeypatch, [
+        FakeResponse({'access_token': 'access-token', 'expires_in': 7200}),
+        FakeResponse({'media_id': 'cover-media-id'}),
+        FakeResponse({'media_id': 'draft-media-id'}),
+        FakeResponse({'publish_id': 'publish-job-id'}),
+        FakeResponse({'publish_status': 0, 'article_id': 'article-1', 'article_detail': {'item': [
+            {'idx': 1, 'article_url': 'https://mp.weixin.qq.com/s/article-1'},
+        ]}}),
+    ])
+    adapter = WeChatOfficialAccountAdapter()
+    adapter.poll_delay_seconds = 0
+
+    result = await adapter.publish(_payload(_cover(tmp_path)))
+
+    assert result.status == 'posted'
+    assert result.remote_id == 'article-1'
+    assert result.url == 'https://mp.weixin.qq.com/s/article-1'
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'article_url',
+    [
+        'https://evil.example/s/article-1',
+        'https://mp.weixin.qq.com.evil.example/s/article-1',
+        'https://mp.weixin.qq.com@evil.example/s/article-1',
+        'https://user@mp.weixin.qq.com/s/article-1',
+        'https://mp.weixin.qq.com:8443/s/article-1',
+        'https://mp.weixin.qq.com/cgi-bin/fake/article-1',
+    ],
+)
+async def test_wechat_rejects_noncanonical_article_hosts_and_paths(
+    monkeypatch, tmp_path, article_url
+):
+    from tgfarm.s9_growth.wechat import WeChatOfficialAccountAdapter
+
+    _install(monkeypatch, [
+        FakeResponse({'access_token': 'access-token', 'expires_in': 7200}),
+        FakeResponse({'media_id': 'cover-media-id'}),
+        FakeResponse({'media_id': 'draft-media-id'}),
+        FakeResponse({'publish_id': 'publish-job-id'}),
+        FakeResponse({'publish_status': 0, 'article_id': 'article-1', 'article_detail': {'item': [
+            {'idx': 1, 'article_url': article_url},
+        ]}}),
+    ])
+    adapter = WeChatOfficialAccountAdapter()
+    adapter.poll_delay_seconds = 0
+
+    result = await adapter.publish(_payload(_cover(tmp_path)))
+
+    assert result.status == 'unknown'
+    assert result.remote_id == 'article-1'
+    assert result.url is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'article_detail',
+    [
+        [],
+        {'item': {'article_id': 'article-1', 'article_url': 'https://mp.weixin.qq.com/s/article-1'}},
+        {'item': 'malformed'},
+        {'item': [None]},
+    ],
+)
+async def test_wechat_malformed_article_detail_shapes_return_unknown(
+    monkeypatch, tmp_path, article_detail
+):
+    from tgfarm.s9_growth.wechat import WeChatOfficialAccountAdapter
+
+    _install(monkeypatch, [
+        FakeResponse({'access_token': 'access-token', 'expires_in': 7200}),
+        FakeResponse({'media_id': 'cover-media-id'}),
+        FakeResponse({'media_id': 'draft-media-id'}),
+        FakeResponse({'publish_id': 'publish-job-id'}),
+        FakeResponse({'publish_status': 0, 'article_id': 'article-1', 'article_detail': article_detail}),
+    ])
+    adapter = WeChatOfficialAccountAdapter()
+    adapter.poll_delay_seconds = 0
+
+    result = await adapter.publish(_payload(_cover(tmp_path)))
+
+    assert result.status == 'unknown'
+    assert result.remote_id == 'article-1'
+    assert result.url is None
+
+
+@pytest.mark.asyncio
+async def test_wechat_accepts_canonical_short_article_url_with_query(monkeypatch, tmp_path):
+    from tgfarm.s9_growth.wechat import WeChatOfficialAccountAdapter
+
+    article_url = 'https://mp.weixin.qq.com/s?__biz=account&mid=123&idx=1&sn=abc'
+    _install(monkeypatch, [
+        FakeResponse({'access_token': 'access-token', 'expires_in': 7200}),
+        FakeResponse({'media_id': 'cover-media-id'}),
+        FakeResponse({'media_id': 'draft-media-id'}),
+        FakeResponse({'publish_id': 'publish-job-id'}),
+        FakeResponse({'publish_status': 0, 'article_id': 'article-1', 'article_detail': {'item': [
+            {'idx': 1, 'article_url': article_url},
+        ]}}),
+    ])
+    adapter = WeChatOfficialAccountAdapter()
+    adapter.poll_delay_seconds = 0
+
+    result = await adapter.publish(_payload(_cover(tmp_path)))
+
+    assert result.status == 'posted'
+    assert result.remote_id == 'article-1'
+    assert result.url == article_url
+
+
+@pytest.mark.asyncio
+async def test_wechat_reads_article_id_from_freepublish_get_root(monkeypatch, tmp_path):
+    from tgfarm.s9_growth.wechat import WeChatOfficialAccountAdapter
+
+    _install(monkeypatch, [
+        FakeResponse({'access_token': 'access-token', 'expires_in': 7200}),
+        FakeResponse({'media_id': 'cover-media-id'}),
+        FakeResponse({'media_id': 'draft-media-id'}),
+        FakeResponse({'publish_id': 'publish-job-id'}),
+        FakeResponse({'publish_status': 0, 'article_id': 'article-root', 'article_detail': {'item': [
+            {'idx': 1, 'article_url': 'https://mp.weixin.qq.com/s/article-root'}
+        ]}}),
+    ])
+    adapter = WeChatOfficialAccountAdapter()
+    adapter.poll_delay_seconds = 0
+
+    result = await adapter.publish(_payload(_cover(tmp_path)))
+
+    assert result.status == 'posted'
+    assert result.remote_id == 'article-root'
+    assert result.url == 'https://mp.weixin.qq.com/s/article-root'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'article_url',
+    [
+        'https://mp.weixin.qq.com/s/article-1/extra',
+        'https://mp.weixin.qq.com/s/article-1#fragment',
+    ],
+)
+async def test_wechat_rejects_article_url_with_extra_path_or_fragment(
+    monkeypatch, tmp_path, article_url
+):
+    from tgfarm.s9_growth.wechat import WeChatOfficialAccountAdapter
+
+    _install(monkeypatch, [
+        FakeResponse({'access_token': 'access-token', 'expires_in': 7200}),
+        FakeResponse({'media_id': 'cover-media-id'}),
+        FakeResponse({'media_id': 'draft-media-id'}),
+        FakeResponse({'publish_id': 'publish-job-id'}),
+        FakeResponse({'publish_status': 0, 'article_id': 'article-root', 'article_detail': {'item': [
+            {'idx': 1, 'article_url': article_url},
+        ]}}),
+    ])
+    adapter = WeChatOfficialAccountAdapter()
+    adapter.poll_delay_seconds = 0
+
+    result = await adapter.publish(_payload(_cover(tmp_path)))
+
+    assert result.status == 'unknown'
+    assert result.remote_id == 'article-root'
+    assert result.url is None

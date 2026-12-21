@@ -467,3 +467,27 @@ production DB/publication and remote rollout remain UNKNOWN.
 
 Next: P54-H WeChat canonical URL and article ID proof. No live publication,
 process restart, production write, CI or push was performed.
+## Checkpoint 2026-12-21 - P54-H WeChat evidence acceptance GREEN
+
+- P54-H is integrated offline on top of `72aaa77`. WeChat `freepublish/get`
+  reads the real response shape with root `article_id` and
+  `article_detail.item[0].article_url`.
+- The adapter requires exact host `mp.weixin.qq.com`, HTTPS, no userinfo,
+  no disallowed port, no fragment, and either one `/s/<id>` path segment or
+  `/s` with a query. Missing or malformed evidence returns `unknown` with the
+  provider reconciliation ID and no URL.
+- RED was 3 failed / 26 passed / 1.50s. Focused GREEN was 30 passed / 0 failed /
+  2.09s. WeChat plus crosspost seam was 32 passed / 0 failed / 7 deselected /
+  2.56s.
+- Preflight passed: compileall, Node syntax, queue check 104 tasks / 0 problems,
+  secret scan and diff check.
+- Frozen full suite: 5229 passed, 0 failed, 33 skipped, 4 xfailed, 2 warnings
+  in 721.07s. Native exit 0.
+- Added `docs/WORKING_PROTOCOL_20261221.md` and `docs/WORKPLAN_20261221.md` to
+  minimize repeated context and full-suite cost.
+- Live WeChat behavior, production DB/publication, CI for this dirty tree and
+  remote push remain UNKNOWN. No live call, publication, restart or push was
+  performed.
+- Next step: read-only audit of the next narrow reliability seam, then one
+  disjoint implementation wave. Do not start another full suite until code is
+  frozen again.

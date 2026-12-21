@@ -7,6 +7,7 @@ import io
 import re
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 from PIL import Image
@@ -312,12 +313,49 @@ class WeChatOfficialAccountAdapter:
                 except (TypeError, ValueError):
                     publish_status = -1
                 if publish_status == 0:
-                    details = status_data.get('article_detail') or {}
-                    items = details.get('item') or []
-                    first = items[0] if items and isinstance(items[0], dict) else {}
-                    article_id = str(first.get('article_id') or publish_id)
-                    article_url = str(first.get('article_url') or '').strip()
-                    return CrosspostResult(platform=self.platform, status='posted', remote_id=article_id, url=article_url if article_url.startswith('https://') else None)
+                    details = status_data.get('article_detail')
+                    items = details.get('item') if isinstance(details, dict) else None
+                    first = items[0] if isinstance(items, list) and items and isinstance(items[0], dict) else {}
+                    raw_article_id = status_data.get('article_id')
+                    article_id = (
+                        str(raw_article_id).strip()
+                        if isinstance(raw_article_id, (str, int)) and not isinstance(raw_article_id, bool)
+                        else ''
+                    )
+                    raw_article_url = first.get('article_url')
+                    article_url = raw_article_url.strip() if isinstance(raw_article_url, str) else ''
+                    valid_url = False
+                    try:
+                        parsed_url = urlsplit(article_url)
+                        hostname = parsed_url.hostname or ''
+                        port = parsed_url.port
+                        path_id = parsed_url.path[3:] if parsed_url.path.startswith('/s/') else ''
+                        valid_path = bool(path_id) and '/' not in path_id
+                        valid_short_url = parsed_url.path == '/s' and bool(parsed_url.query)
+                        valid_url = (
+                            parsed_url.scheme == 'https'
+                            and hostname.casefold() == 'mp.weixin.qq.com'
+                            and parsed_url.username is None
+                            and parsed_url.password is None
+                            and port in {None, 443}
+                            and not parsed_url.fragment
+                            and (valid_path or valid_short_url)
+                        )
+                    except ValueError:
+                        valid_url = False
+                    if not article_id or not valid_url:
+                        return CrosspostResult(
+                            platform=self.platform,
+                            status='unknown',
+                            remote_id=article_id or publish_id,
+                            error='WeChat reported a completed publish without a verifiable article ID and canonical HTTPS URL; reconcile in MP admin before retrying.',
+                        )
+                    return CrosspostResult(
+                        platform=self.platform,
+                        status='posted',
+                        remote_id=article_id,
+                        url=article_url,
+                    )
                 if publish_status in {2, 3, 4, 5, 6}:
                     return CrosspostResult(platform=self.platform, status='permanent', remote_id=publish_id, error=f'WeChat publish job ended with publish_status={publish_status}; inspect the Official Account publish center.')
             return CrosspostResult(platform=self.platform, status='scheduled', remote_id=publish_id, error='WeChat accepted the article; processing continues in the Official Account publish queue.')
