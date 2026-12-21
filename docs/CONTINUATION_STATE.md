@@ -491,3 +491,22 @@ process restart, production write, CI or push was performed.
 - Next step: read-only audit of the next narrow reliability seam, then one
   disjoint implementation wave. Do not start another full suite until code is
   frozen again.
+
+## Checkpoint 2026-12-21 - P54-I Bluesky evidence acceptance GREEN
+
+- P54-I is integrated offline on top of commit `1789941`. Bluesky
+  `createRecord` now requires a dict response containing exactly
+  `at://<session DID>/app.bsky.feed.post/<rkey>` before returning `posted` or
+  constructing a `bsky.app` URL. Missing or malformed HTTP-200 success returns
+  `unknown` with no fabricated URL and retains only a raw nonempty URI for
+  reconciliation.
+- RED was 7 failed / 4 passed / 1.26s. Focused GREEN was 11 passed / 0 failed /
+  1.00s. Bluesky plus crosspost seam was 11 passed / 0 failed / 9 deselected /
+  1.27s.
+- Frozen full suite: 5237 passed, 0 failed, 33 skipped, 4 xfailed, 2 warnings
+  in 659.60s. Native exit 0. Preflight remained green with queue 105/0.
+- Live Bluesky behavior, production DB/publication, CI for this dirty tree and
+  remote push remain UNKNOWN. No live call, publication, restart or push was
+  performed.
+- Next step: one read-only audit of the next narrow reliability seam. Reuse the
+  working protocol and do not rerun the full suite until product code changes.

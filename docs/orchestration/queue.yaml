@@ -4528,3 +4528,40 @@ tasks:
       - 'UNKNOWN: live WeChat API behavior, production DB/publication and remote rollout remain unobserved.'
     next_action: 'P54-H integrated offline. Continue with the next read-only reliability audit; keep live rollout, CI and push owner-gated.'
 
+  - id: P54-I
+    title: Fail closed on Bluesky HTTP-200 createRecord envelopes without a valid URI
+    description: "Bluesky createRecord must not report posted or fabricate a bsky.app URL when the HTTP-200 response is missing, malformed, or contains a URI for another collection or DID."
+    priority: high
+    category: reliability
+    status: INTEGRATED
+    owner_role: Integrations Engineer
+    owner_agent: bluesky_envelope_fix
+    base_sha: 1789941
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/s9_growth/adapters.py
+      - tests/test_bluesky_adapter.py
+    depends_on: [P54-H]
+    blocked_by: []
+    p_refs: []
+    acceptance: "valid at://<session DID>/app.bsky.feed.post/<rkey> returns posted with the canonical bsky.app profile URL; missing, empty, non-object, malformed, wrong-collection, missing-rkey, or DID-mismatched HTTP-200 responses return unknown without a fabricated URL or remote ID; existing session, transport and explicit API errors remain unchanged."
+    test_commands:
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_bluesky_adapter.py"
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: INTEGRATED
+    retry_count: 0
+    attempt_limit: 2
+    started_at: '2026-12-21T13:00:00+03:00'
+    updated_at: '2026-12-21T15:00:00+03:00'
+    completed_at: '2026-12-21T15:00:00+03:00'
+    evidence:
+      - 'CODE_VERIFIED: read-only audit found Bluesky createRecord treats missing or malformed HTTP-200 URI responses as posted and can fabricate a URL from an arbitrary final URI segment.'
+      - 'TEST_VERIFIED: RED 7 failed/4 passed/1.26s on missing, empty, non-dict, wrong-host, missing-rkey, wrong-collection, DID-mismatched and extra-path responses.'
+      - 'CODE_VERIFIED: createRecord now requires a dict response and exact at://<session DID>/app.bsky.feed.post/<rkey>; malformed success returns unknown without a URL and keeps only a raw nonempty URI for reconciliation.'
+      - 'TEST_VERIFIED: focused Bluesky suite 11 passed/0 failed/1.00s; Bluesky plus crosspost seam 11 passed/0 failed/9 deselected/1.27s.'
+      - 'TEST_VERIFIED: final frozen full suite 5237 passed/0 failed/33 skipped/4 xfailed/2 warnings/659.60s, native exit 0.'
+      - 'TEST_VERIFIED: compileall, Node syntax, queue_check 105/0, secret scan and git diff --check passed.'
+      - 'UNKNOWN: live Bluesky API behavior and remote publication remain unobserved.'
+    next_action: 'P54-I integrated offline. Continue with the next read-only reliability audit; keep live rollout, CI and push owner-gated.'
+

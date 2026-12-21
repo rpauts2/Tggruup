@@ -674,12 +674,23 @@ class BlueskyAdapter:
                 )
                 response.raise_for_status()
                 result = response.json()
-                uri = str(result.get("uri") or "")
-                rkey = uri.rsplit("/", 1)[-1] if uri else ""
-                url = f"https://bsky.app/profile/{handle}/post/{rkey}" if rkey else None
+                uri = result.get("uri") if isinstance(result, dict) else None
+                uri = uri.strip() if isinstance(uri, str) else ""
+                match = re.fullmatch(
+                    r"at://([^/]+)/app\.bsky\.feed\.post/([^/]+)", uri
+                )
+                if not match or match.group(1) != did or not match.group(2):
+                    return CrosspostResult(
+                        platform=self.platform,
+                        status="unknown",
+                        remote_id=uri or None,
+                        error="Bluesky returned no verifiable record URI; reconcile the destination before retrying.",
+                    )
+                rkey = match.group(2)
+                url = f"https://bsky.app/profile/{handle}/post/{rkey}"
                 return CrosspostResult(
                     platform=self.platform, status="posted",
-                    remote_id=uri or rkey, url=url,
+                    remote_id=uri, url=url,
                 )
         except Exception as exc:  # noqa: BLE001 - no blind retries after ambiguous write errors
             status = crosspost_error_status(exc)

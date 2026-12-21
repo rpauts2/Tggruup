@@ -105,3 +105,48 @@ async def test_bluesky_adapter_enforces_combined_post_length(monkeypatch):
     posted_text = post_kwargs["json"]["record"]["text"]
     assert len(posted_text) <= 300
     assert posted_text.startswith(("T" * 119) + "…")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('create_record_payload', 'expected_remote_id'),
+    [
+        ({}, None),
+        ({'uri': ''}, None),
+        ({'uri': 'https://bsky.app/profile/demo.bsky.social/post/xyz'},
+         'https://bsky.app/profile/demo.bsky.social/post/xyz'),
+        ({'uri': 'at://did:plc:abc/app.bsky.feed.post'},
+         'at://did:plc:abc/app.bsky.feed.post'),
+        ({'uri': 'at://did:plc:abc/app.bsky.feed.like/xyz'},
+         'at://did:plc:abc/app.bsky.feed.like/xyz'),
+        ({'uri': 'at://did:plc:def/app.bsky.feed.post/xyz'},
+         'at://did:plc:def/app.bsky.feed.post/xyz'),
+        ({'uri': 'at://did:plc:abc/app.bsky.feed.post/xyz/extra'},
+         'at://did:plc:abc/app.bsky.feed.post/xyz/extra'),
+        ([], None),
+    ],
+)
+async def test_bluesky_does_not_confirm_publish_without_canonical_record_uri(
+    monkeypatch, create_record_payload, expected_remote_id
+):
+    from tgfarm.s9_growth import adapters
+    import httpx
+
+    class ResponseClient(FakeClient):
+        async def post(self, url, **kwargs):
+            self.calls.append((url, kwargs))
+            if url.endswith('createSession'):
+                return FakeResponse({'accessJwt': 'access-jwt', 'did': 'did:plc:abc'})
+            return FakeResponse(create_record_payload)
+
+    ResponseClient.calls = []
+    monkeypatch.setattr(adapters, 'get_settings', lambda: SimpleNamespace(
+        bluesky_handle='demo.bsky.social', bluesky_app_password='app-password'
+    ))
+    monkeypatch.setattr(httpx, 'AsyncClient', ResponseClient)
+
+    result = await adapters.BlueskyAdapter().publish(CrosspostPayload(
+        platform='bluesky', title='Hello Bluesky', text='A useful short post'
+    ))
+
+    assert result.status == 'unknown'
+    assert result.remote_id == expected_remote_id
+    assert result.url is None
