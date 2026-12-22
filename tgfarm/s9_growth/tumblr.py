@@ -14,6 +14,7 @@ from tgfarm.tumblr_oauth import API_ROOT, USER_AGENT, get_valid_tumblr_access_to
 
 MAX_BLOCK_CHARS = 4096
 MAX_POST_CHARS = 20_000
+MAX_POST_ID_DIGITS = 20
 
 
 def _valid_http_url(value: str) -> str:
@@ -26,6 +27,79 @@ def _valid_http_url(value: str) -> str:
     if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
         return ""
     return value
+
+
+def _safe_post_id(value: object) -> str:
+    """Return a bounded scalar Tumblr post ID, or an empty string.
+
+    Tumblr post identifiers are decimal values.  Keep the accepted form narrow
+    because the value is later used in a public permalink path.
+    """
+    if isinstance(value, bool):
+        return ""
+    if isinstance(value, int):
+        if 0 < value < 10**MAX_POST_ID_DIGITS:
+            return str(value)
+        return ""
+    if not isinstance(value, str):
+        return ""
+    candidate = value.strip()
+    if not re.fullmatch(rf"[0-9]{{1,{MAX_POST_ID_DIGITS}}}", candidate):
+        return ""
+    if int(candidate) <= 0:
+        return ""
+    return candidate
+
+
+def _selected_blog_host(identifier: object) -> str:
+    """Normalize the selected Tumblr blog identifier to its expected host."""
+    raw = str(identifier or "").strip()
+    if not raw:
+        return ""
+    candidate = raw if "://" in raw else f"https://{raw}"
+    try:
+        parsed = urlsplit(candidate)
+        port = parsed.port
+    except ValueError:
+        return ""
+    if (
+        not parsed.hostname
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+        or parsed.path not in {"", "/"}
+        or port not in {None, 443}
+    ):
+        return ""
+    host = parsed.hostname.lower()
+    return host if "." in host else f"{host}.tumblr.com"
+
+
+def _tumblr_permalink(blog_url: object, blog_identifier: object, post_id: str) -> str:
+    """Build a permalink only when it is HTTPS and bound to the selected blog."""
+    value = _valid_http_url(str(blog_url or ""))
+    if not value or not post_id:
+        return ""
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port
+    except ValueError:
+        return ""
+    expected_host = _selected_blog_host(blog_identifier)
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.hostname.lower() != expected_host
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+        or parsed.path not in {"", "/"}
+        or port not in {None, 443}
+    ):
+        return ""
+    return f"https://{expected_host}/post/{post_id}"
 
 
 def _oauth_failure_status(exc: BaseException) -> str:
@@ -165,23 +239,63 @@ class TumblrAdapter:
                     result = response.json()
                 except ValueError:
                     result = {}
-            meta = result.get("meta") or {}
-            if isinstance(meta, dict) and int(meta.get("status") or 201) >= 400:
+            if not isinstance(result, dict):
                 return CrosspostResult(
                     platform=self.platform,
-                    status="permanent",
-                    error="Tumblr отклонил NPF-публикацию; проверь права записи и формат поста.",
+                    status="unknown",
+                    error="Tumblr returned a malformed success envelope; reconcile before retrying.",
                 )
-            data = result.get("response") or {}
-            post_id = str(data.get("id_string") or data.get("id") or "").strip()
+            meta = result.get("meta")
+            if not isinstance(meta, dict):
+                meta = {}
+            raw_meta_status = meta.get("status")
+            data = result.get("response")
+            if not isinstance(data, dict):
+                return CrosspostResult(
+                    platform=self.platform,
+                    status="unknown",
+                    error="Tumblr returned a malformed post envelope; reconcile before retrying.",
+                )
+            post_id = _safe_post_id(data.get("id_string")) or _safe_post_id(data.get("id"))
             if not post_id:
                 return CrosspostResult(
                     platform=self.platform,
                     status="unknown",
                     error="Tumblr принял запрос, но не вернул ID публикации. Проверь блог перед повтором.",
                 )
-            blog_url = _valid_http_url(str(settings.tumblr_blog_url or ""))
-            permalink = f"{blog_url.rstrip('/')}/post/{post_id}" if blog_url else None
+            if isinstance(raw_meta_status, bool) or not isinstance(raw_meta_status, int):
+                return CrosspostResult(
+                    platform=self.platform,
+                    status="unknown",
+                    remote_id=post_id,
+                    error="Tumblr returned malformed response metadata; reconcile before retrying.",
+                )
+            if raw_meta_status >= 400:
+                return CrosspostResult(
+                    platform=self.platform,
+                    status="permanent",
+                    remote_id=post_id,
+                    error="Tumblr ???????? NPF-??????????; ??????? ????? ?????? ? ?????? ?????.",
+                )
+            if not 200 <= raw_meta_status < 300:
+                return CrosspostResult(
+                    platform=self.platform,
+                    status="unknown",
+                    remote_id=post_id,
+                    error="Tumblr returned a non-success response status; reconcile before retrying.",
+                )
+            permalink = _tumblr_permalink(
+                settings.tumblr_blog_url,
+                settings.tumblr_blog_identifier,
+                post_id,
+            )
+            if not permalink:
+                return CrosspostResult(
+                    platform=self.platform,
+                    status="unknown",
+                    remote_id=post_id,
+                    error="Tumblr returned a post ID without a usable selected-blog permalink; reconcile before retrying.",
+                )
             return CrosspostResult(
                 platform=self.platform,
                 status="posted",

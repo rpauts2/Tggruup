@@ -27,6 +27,9 @@ class FakeResponse:
 
 class FakeInstagramClient:
     calls = []
+    publish_payload = {"id": "media-789"}
+    lookup_payload = {"id": "media-789", "permalink": "https://www.instagram.com/p/abc123/"}
+    lookup_error = None
 
     def __init__(self, *args, **kwargs):
         pass
@@ -42,7 +45,7 @@ class FakeInstagramClient:
         if url.endswith("/media"):
             return FakeResponse({"id": "container-123"})
         if url.endswith("/media_publish"):
-            return FakeResponse({"id": "media-789"})
+            return FakeResponse(self.publish_payload)
         raise AssertionError("unexpected Instagram POST " + url)
 
     async def get(self, url, **kwargs):
@@ -50,7 +53,9 @@ class FakeInstagramClient:
         if url.endswith("/container-123"):
             return FakeResponse({"status_code": "FINISHED"})
         if url.endswith("/media-789"):
-            return FakeResponse({"id": "media-789", "permalink": "https://www.instagram.com/p/abc123/"})
+            if self.lookup_error:
+                raise self.lookup_error
+            return FakeResponse(self.lookup_payload)
         raise AssertionError("unexpected Instagram GET " + url)
 
 
@@ -97,12 +102,136 @@ async def test_instagram_adapter_publishes_image_container(monkeypatch):
     assert publish[2]["data"]["creation_id"] == "container-123"
 
 
+@pytest.mark.parametrize(
+    "lookup_payload",
+    [
+        {"id": "different-media", "permalink": "https://www.instagram.com/p/abc123/"},
+        {"permalink": "https://www.instagram.com/p/abc123/"},
+        {"id": "media-789", "permalink": "https://instagram.example/p/abc123/"},
+        {"id": "media-789", "permalink": "http://www.instagram.com/p/abc123/"},
+        {"id": "media-789", "permalink": "https://www.instagram.com/p/abc123/?source=share"},
+        {"id": "media-789", "permalink": "https://user@www.instagram.com/p/abc123/"},
+        {"id": "media-789", "permalink": None},
+        ["malformed", "success", "envelope"],
+    ],
+)
+@pytest.mark.asyncio
+async def test_instagram_adapter_requires_matching_media_and_canonical_permalink(
+    monkeypatch, lookup_payload
+):
+    from tgfarm import instagram_oauth
+    from tgfarm.s9_growth import instagram
+
+    FakeInstagramClient.calls = []
+    monkeypatch.setattr(FakeInstagramClient, "lookup_payload", lookup_payload)
+    monkeypatch.setattr(FakeInstagramClient, "lookup_error", None)
+    monkeypatch.setattr(instagram, "get_settings", _settings)
+
+    async def get_token():
+        return "access-token"
+
+    monkeypatch.setattr(instagram_oauth, "get_valid_instagram_access_token", get_token)
+    monkeypatch.setattr(instagram, "_ensure_jpeg", lambda path: path)
+    monkeypatch.setattr(instagram, "_signed_media_url", lambda path, post_id, kind: "https://farm.example/signed.jpg")
+    monkeypatch.setattr(httpx, "AsyncClient", FakeInstagramClient)
+
+    result = await instagram.InstagramAdapter().publish(CrosspostPayload(
+        platform="instagram",
+        title="A useful title",
+        text="A short factual caption",
+        image_path="/media/cover.png",
+        meta={"post_public_id": "post-1"},
+    ))
+
+    assert result.status == "unknown"
+    assert result.remote_id == "media-789"
+    assert result.url is None
+
+
+@pytest.mark.parametrize(
+    "publish_payload",
+    [
+        {},
+        {"id": []},
+        {"id": "../media-789"},
+        {"id": "media-789?fields=permalink"},
+        {"id": "media-789/extra"},
+    ],
+)
+@pytest.mark.asyncio
+async def test_instagram_adapter_does_not_lookup_malformed_published_media_ids(
+    monkeypatch, publish_payload
+):
+    from tgfarm import instagram_oauth
+    from tgfarm.s9_growth import instagram
+
+    FakeInstagramClient.calls = []
+    monkeypatch.setattr(FakeInstagramClient, "publish_payload", publish_payload)
+    monkeypatch.setattr(instagram, "get_settings", _settings)
+
+    async def get_token():
+        return "access-token"
+
+    monkeypatch.setattr(instagram_oauth, "get_valid_instagram_access_token", get_token)
+    monkeypatch.setattr(instagram, "_ensure_jpeg", lambda path: path)
+    monkeypatch.setattr(instagram, "_signed_media_url", lambda path, post_id, kind: "https://farm.example/signed.jpg")
+    monkeypatch.setattr(httpx, "AsyncClient", FakeInstagramClient)
+
+    result = await instagram.InstagramAdapter().publish(CrosspostPayload(
+        platform="instagram",
+        title="A useful title",
+        text="A short factual caption",
+        image_path="/media/cover.png",
+        meta={"post_public_id": "post-1"},
+    ))
+
+    assert result.status == "unknown"
+    assert result.remote_id == "container-123"
+    assert result.url is None
+    assert not [call for call in FakeInstagramClient.calls if call[0] == "GET"]
+
+
+@pytest.mark.asyncio
+async def test_instagram_adapter_keeps_publish_unknown_when_permalink_lookup_fails(monkeypatch):
+    from tgfarm import instagram_oauth
+    from tgfarm.s9_growth import instagram
+
+    FakeInstagramClient.calls = []
+    monkeypatch.setattr(FakeInstagramClient, "lookup_error", httpx.ReadTimeout("lookup timed out"))
+    monkeypatch.setattr(instagram, "get_settings", _settings)
+
+    async def get_token():
+        return "access-token"
+
+    monkeypatch.setattr(instagram_oauth, "get_valid_instagram_access_token", get_token)
+    monkeypatch.setattr(instagram, "_ensure_jpeg", lambda path: path)
+    monkeypatch.setattr(instagram, "_signed_media_url", lambda path, post_id, kind: "https://farm.example/signed.jpg")
+    monkeypatch.setattr(httpx, "AsyncClient", FakeInstagramClient)
+
+    result = await instagram.InstagramAdapter().publish(CrosspostPayload(
+        platform="instagram",
+        title="A useful title",
+        text="A short factual caption",
+        image_path="/media/cover.png",
+        meta={"post_public_id": "post-1"},
+    ))
+
+    assert result.status == "unknown"
+    assert result.remote_id == "media-789"
+    assert result.url is None
+
+
 @pytest.mark.asyncio
 async def test_instagram_adapter_publishes_reel_only_after_processing_finishes(monkeypatch):
     from tgfarm import instagram_oauth
     from tgfarm.s9_growth import instagram
 
     FakeInstagramClient.calls = []
+    monkeypatch.setattr(
+        FakeInstagramClient,
+        "lookup_payload",
+        {"id": "media-789", "permalink": "https://www.instagram.com/reel/def456/"},
+    )
     monkeypatch.setattr(instagram, "get_settings", _settings)
 
     async def get_token():
@@ -123,6 +252,7 @@ async def test_instagram_adapter_publishes_reel_only_after_processing_finishes(m
 
     assert result.status == "posted"
     assert result.remote_id == "media-789"
+    assert result.url == "https://www.instagram.com/reel/def456/"
     create = next(call for call in FakeInstagramClient.calls if call[0] == "POST" and call[1].endswith("/media"))
     assert create[2]["data"]["media_type"] == "REELS"
     assert create[2]["data"]["video_url"] == "https://farm.example/signed.mp4"

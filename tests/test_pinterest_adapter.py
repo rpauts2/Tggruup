@@ -11,10 +11,14 @@ from tgfarm.core.schemas import CrosspostPayload
 
 class FakeResponse:
     status_code = 201
-    content = b'{"id":"987654321012345678","board_id":"123456789012345678"}'
+    default_payload = {"id": "987654321012345678", "board_id": "123456789012345678"}
+
+    def __init__(self, payload=None):
+        self._payload = self.default_payload if payload is None else payload
+        self.content = b"{}"
 
     def json(self):
-        return {"id": "987654321012345678", "board_id": "123456789012345678"}
+        return self._payload
 
     def raise_for_status(self):
         return None
@@ -22,6 +26,7 @@ class FakeResponse:
 
 class FakePinterestClient:
     calls = []
+    response_payload = None
 
     def __init__(self, *args, **kwargs):
         pass
@@ -34,7 +39,7 @@ class FakePinterestClient:
 
     async def post(self, url, **kwargs):
         self.calls.append((url, kwargs))
-        return FakeResponse()
+        return FakeResponse(self.response_payload)
 
 
 @pytest.mark.asyncio
@@ -93,6 +98,71 @@ async def test_pinterest_adapter_creates_image_pin_on_selected_board(monkeypatch
     }
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("response_payload", "expected_remote_id"),
+    [
+        ({"id": "987654321012345678"}, "987654321012345678"),
+        (
+            {"id": "987654321012345678", "board_id": "999999999999999999"},
+            "987654321012345678",
+        ),
+        (
+            {"id": "987654321012345678", "board_id": ["123456789012345678"]},
+            "987654321012345678",
+        ),
+        (
+            {"id": "pin-987654321012345678", "board_id": "123456789012345678"},
+            "pin-987654321012345678",
+        ),
+        (
+            {"id": "0987654321012345678", "board_id": "123456789012345678"},
+            "0987654321012345678",
+        ),
+        ({"board_id": "123456789012345678"}, None),
+    ],
+)
+async def test_pinterest_adapter_keeps_unverified_pin_unknown(
+    tmp_path, monkeypatch, response_payload, expected_remote_id
+):
+    from tgfarm import pinterest_oauth
+    from tgfarm.s9_growth import instagram, pinterest
+
+    FakePinterestClient.calls = []
+    monkeypatch.setattr(FakePinterestClient, "response_payload", response_payload)
+    monkeypatch.setattr(
+        pinterest,
+        "get_settings",
+        lambda: SimpleNamespace(
+            pinterest_app_id="app-id",
+            pinterest_app_secret="app-secret",
+            pinterest_access_token="saved-token",
+            pinterest_refresh_token="refresh-token",
+            pinterest_board_id="123456789012345678",
+        ),
+    )
+
+    async def get_token():
+        return "access-token"
+
+    monkeypatch.setattr(pinterest_oauth, "get_valid_pinterest_access_token", get_token)
+    monkeypatch.setattr(instagram, "_signed_media_url", lambda *args: "https://farm.example/cover.jpg")
+    monkeypatch.setattr(instagram, "_ensure_jpeg", lambda path: path)
+    monkeypatch.setattr(httpx, "AsyncClient", FakePinterestClient)
+
+    result = await pinterest.PinterestAdapter().publish(CrosspostPayload(
+        platform="pinterest",
+        title="A useful Pin",
+        text="A factual description",
+        image_path=str(tmp_path / "cover.png"),
+        meta={"post_public_id": "post-unknown"},
+    ))
+
+    assert result.status == "unknown"
+    assert result.remote_id == expected_remote_id
+    assert result.url is None
+
+
 def test_pinterest_adapter_requires_oauth_and_a_board(monkeypatch):
     from tgfarm.s9_growth.pinterest import PinterestAdapter
 
@@ -126,6 +196,7 @@ class FakeVideoResponse:
 
 class FakePinterestVideoClient:
     calls = []
+    pin_response = {"id": "456789012345678901", "board_id": "123456789012345678"}
 
     def __init__(self, *args, **kwargs):
         pass
@@ -147,7 +218,7 @@ class FakePinterestVideoClient:
         if url == "https://pinterest-media-upload.s3-accelerate.amazonaws.com/":
             return FakeVideoResponse({}, status_code=204, content=b"")
         if url.endswith("/pins"):
-            return FakeVideoResponse({"id": "video-pin-456"}, status_code=201)
+            return FakeVideoResponse(self.pin_response, status_code=201)
         raise AssertionError("unexpected Pinterest POST " + url)
 
     async def get(self, url, **kwargs):
@@ -158,8 +229,21 @@ class FakePinterestVideoClient:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("pin_response", "expected_status"),
+    [
+        (
+            {"id": "456789012345678901", "board_id": "123456789012345678"},
+            "posted",
+        ),
+        (
+            {"id": "456789012345678901", "board_id": "999999999999999999"},
+            "unknown",
+        ),
+    ],
+)
 async def test_pinterest_adapter_uploads_video_waits_for_ready_and_creates_video_pin(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, pin_response, expected_status
 ):
     from tgfarm import pinterest_oauth
     from tgfarm.s9_growth import instagram, pinterest
@@ -169,6 +253,7 @@ async def test_pinterest_adapter_uploads_video_waits_for_ready_and_creates_video
     cover = tmp_path / "cover.png"
     cover.write_bytes(b"fake-cover-content")
     FakePinterestVideoClient.calls = []
+    monkeypatch.setattr(FakePinterestVideoClient, "pin_response", pin_response)
 
     monkeypatch.setattr(
         pinterest,
@@ -178,7 +263,7 @@ async def test_pinterest_adapter_uploads_video_waits_for_ready_and_creates_video
             pinterest_app_secret="app-secret",
             pinterest_access_token="saved-token",
             pinterest_refresh_token="refresh-token",
-            pinterest_board_id="board-123",
+            pinterest_board_id="123456789012345678",
             video_max_mb=45,
         ),
     )
@@ -205,9 +290,12 @@ async def test_pinterest_adapter_uploads_video_waits_for_ready_and_creates_video
         meta={"post_public_id": "post-video-1"},
     ))
 
-    assert result.status == "posted"
-    assert result.remote_id == "video-pin-456"
-    assert result.url == "https://www.pinterest.com/pin/video-pin-456/"
+    assert result.status == expected_status
+    assert result.remote_id == "456789012345678901"
+    if expected_status == "posted":
+        assert result.url == "https://www.pinterest.com/pin/456789012345678901/"
+    else:
+        assert result.url is None
     register_index = next(i for i, call in enumerate(FakePinterestVideoClient.calls) if call[0] == "POST" and call[1].endswith("/media"))
     upload_index = next(i for i, call in enumerate(FakePinterestVideoClient.calls) if call[0] == "POST" and "pinterest-media-upload" in call[1])
     poll_index = next(i for i, call in enumerate(FakePinterestVideoClient.calls) if call[0] == "GET")
@@ -216,6 +304,7 @@ async def test_pinterest_adapter_uploads_video_waits_for_ready_and_creates_video
     assert FakePinterestVideoClient.calls[upload_index][2]["data"]["key"] == "uploads/video.mp4"
     assert FakePinterestVideoClient.calls[upload_index][2]["files"]["file"][0] == "short.mp4"
     pin_body = FakePinterestVideoClient.calls[create_index][2]["json"]
+    assert pin_body["board_id"] == "123456789012345678"
     assert pin_body["media_source"] == {
         "source_type": "video_id",
         "cover_image_url": "https://farm.example/signed-cover.jpg",

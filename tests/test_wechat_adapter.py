@@ -99,6 +99,31 @@ async def test_wechat_creates_article_and_confirms_published_status(monkeypatch,
 
 
 @pytest.mark.asyncio
+async def test_wechat_rejects_boolean_publish_status_even_with_valid_article_evidence(
+    monkeypatch, tmp_path
+):
+    from tgfarm.s9_growth.wechat import WeChatOfficialAccountAdapter
+
+    _install(monkeypatch, [
+        FakeResponse({'access_token': 'access-token', 'expires_in': 7200}),
+        FakeResponse({'media_id': 'cover-media-id'}),
+        FakeResponse({'media_id': 'draft-media-id'}),
+        FakeResponse({'publish_id': 'publish-job-id'}),
+        FakeResponse({'publish_status': False, 'article_id': 'article-1', 'article_detail': {'item': [
+            {'idx': 1, 'article_url': 'https://mp.weixin.qq.com/s/article-1'}
+        ]}}),
+    ])
+    adapter = WeChatOfficialAccountAdapter()
+    adapter.poll_delay_seconds = 0
+
+    result = await adapter.publish(_payload(_cover(tmp_path)))
+
+    assert result.status == 'unknown'
+    assert result.remote_id == 'article-1'
+    assert result.url is None
+
+
+@pytest.mark.asyncio
 async def test_wechat_stops_after_draft_when_account_lacks_freepublish_permission(monkeypatch, tmp_path):
     from tgfarm.s9_growth.wechat import WeChatOfficialAccountAdapter
 

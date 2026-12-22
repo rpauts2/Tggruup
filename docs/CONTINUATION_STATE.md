@@ -529,3 +529,72 @@ process restart, production write, CI or push was performed.
   performed.
 - Next step: parallel read-only audits of disjoint platform adapters, then
   register implementation waves with non-overlapping ownership.
+
+## Checkpoint 2026-12-21 - P54-K through P54-N accepted; P54-O/P54-P active
+
+- P54-K MAX, P54-L Instagram, P54-M Facebook and P54-N Pinterest are integrated
+  offline in the current working tree. Their scope and evidence are recorded in
+  `docs/WORKPLAN_20261221.md` and `docs/orchestration/queue.yaml`.
+- Coordinator verification: MAX + Instagram + Facebook focused slice
+  **77 passed, 0 failed, 4.01s**. Pinterest focused suite **11 passed, 0 failed,
+  1.07s**. The MAX test reported the existing pytest-asyncio fixture-scope
+  deprecation warning.
+- Queue is **112 tasks, 0 problems**. Product diff remains uncommitted and not
+  pushed. Full suite is intentionally pending until active product edits stop.
+- P54-O owns only `adapters.py` and `tests/test_threads_adapter.py`. P54-P owns
+  only `odnoklassniki.py` and `tests/test_ok_adapter.py`. A LinkedIn audit is
+  read-only and must not modify `adapters.py` while P54-O is active.
+- Live API behavior, publication outcomes, production DB changes, process state,
+  public URL reachability and remote CI are `UNKNOWN`. No live calls,
+  publication, production writes, process restart, commit or push occurred.
+- Next: receive O/P results, independently inspect the diffs and tests, process
+  the LinkedIn audit, run seam/preflight checks, freeze changes, then run the
+  full suite once.
+
+## Checkpoint 2026-12-22 - P54-O reopened; P54-P accepted; LinkedIn queued
+
+- K–N remain integrated offline with the evidence in `docs/WORKPLAN_20261221.md`.
+- P54-O focused Threads test: **22 passed, 0 failed, 1.09s**. Independent
+  review found three concrete gaps: raw empty query/fragment delimiters,
+  redirect lookup statuses, and missing creation-ID retention. O is RUNNING
+  again for RED tests and minimal fixes, owned only by `adapters.py` and
+  `tests/test_threads_adapter.py`.
+- P54-P focused OK test: **24 passed, 0 failed, 1.10s**. Independent review
+  found no contract-breaking flaw. Positive integer/dictionary success ID
+  assertions are a remaining coverage gap.
+- P54-Q LinkedIn response-ID validation is BACKLOG until O releases the shared
+  `adapters.py` path. LinkedIn stays disabled.
+- P54-R WeChat is ASSIGNED to reject boolean `publish_status=False` as a false
+  success while preserving the existing evidence contract.
+- P54-S Tumblr is BACKLOG until the shared-path dependency on O is clear. Its
+  audit found unsafe response IDs and `posted` without a usable permalink.
+- Queue validation: **115 tasks, 0 problems**. No full suite for the current
+  wave. R and S are working on disjoint module paths.
+- Local HEAD remains `ba0877e`; remote GitHub main was observed at
+  `6b3df00137bc03495fcbe042117433970855a38e`. Remote ancestry is unknown. No
+  fetch, merge, commit, push, live call, publication, production DB write, or
+  process restart occurred.
+- Next: independently accept O, finish R/S, then assign Q. After all product
+  edits stop, inspect the final diff, run preflight and one full suite.
+
+## Latest checkpoint - 2026-12-22
+
+- P54-O Threads, P54-Q LinkedIn, P54-R WeChat, and P54-S Tumblr are integrated offline and independently accepted. P54-P OK remains integrated.
+- Evidence slices are recorded in `docs/WORKPLAN_20261221.md` and the queue. The strongest coordinator checks were 126 passed for Threads seam, 97 for LinkedIn plus journal/status, 116 for WeChat plus journal/status, and 94 for Tumblr plus capability/catalogue.
+- Queue validation is **115 tasks, 0 problems**. Product changes remain local, uncommitted, and unpushed. No live calls, publication, production writes, process restarts, or remote CI checks occurred.
+- Next: one read-only audit of the next narrow publication evidence seam, then freeze edits, run final preflight and one full suite.
+
+## Checkpoint 2026-12-22 - P54-T Tumblr and P54-U YouTube accepted
+
+- P54-T is integrated offline. Tumblr now requires a genuine integer `meta.status` in the 2xx range and keeps malformed status outcomes as `unknown` or the existing explicit `permanent` result. Safe post IDs are retained for reconciliation and no URL is fabricated.
+- P54-U is integrated offline. YouTube now accepts only canonical 11-character `[A-Za-z0-9_-]` video IDs from the upload response before returning `posted` and constructing the watch URL. Unsafe and non-scalar values remain `unknown` without a public URL.
+- Coordinator verification: Tumblr plus OAuth **44 passed, 0 failed, 1.18s**; YouTube plus OAuth **19 passed, 0 failed, 1.78s**; claim/journal seam **85 passed, 0 failed, 2.69s**; compileall and diff-check exit `0`.
+- Queue validation is **117 tasks, 0 problems**. All changes remain uncommitted and unpushed. No live call, publication, production DB write, process restart, or remote CI check was performed.
+- Existing warnings remain documented. Live provider behavior, public URL reachability, and remote rollout remain `UNKNOWN`.
+- Next: freeze edits, run preflight and secret scan, then one full test suite.
+
+## Final frozen regression - 2026-12-22
+
+- After freezing product edits, the complete suite finished with **5384 passed, 0 failed, 33 skipped, 4 xfailed, 2 warnings in 684.75s** and native exit code `0`.
+- Queue remained **117 tasks, 0 problems**. Compileall, `node --check`, secret scan, and diff-check were green.
+- No live calls, publications, production DB writes, process restarts, commits, pushes, or remote CI checks were performed. Live provider behavior and public URL reachability remain `UNKNOWN`.

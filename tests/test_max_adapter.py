@@ -42,7 +42,7 @@ class FakeMAXClient:
     response_payload = {
         "message": {
             "body": {"mid": "max-message-77"},
-            "recipient": {"chat_id": 10001},
+            "recipient": {"chat_id": 10001, "chat_type": "channel"},
             "url": "https://max.ru/news/channel/max-message-77",
         }
     }
@@ -103,6 +103,74 @@ async def test_max_adapter_uses_current_messages_endpoint_and_never_puts_token_i
     assert FakeMAXClient.init_kwargs["headers"]["Authorization"] == "max-private-token"
     assert "max-private-token" not in FakeMAXClient.calls[0][0]
     assert "max-private-token" not in str(params)
+
+
+@pytest.mark.parametrize(
+    ("recipient", "include_recipient", "expected_status"),
+    [
+        (None, False, "unknown"),
+        (None, True, "unknown"),
+        ("10001", True, "unknown"),
+        ({}, True, "unknown"),
+        ({"chat_id": [], "chat_type": "channel"}, True, "unknown"),
+        ({"chat_id": "10002", "chat_type": "channel"}, True, "unknown"),
+        ({"chat_id": "10001"}, True, "unknown"),
+        ({"chat_id": "10001", "chat_type": None}, True, "unknown"),
+        ({"chat_id": "10001", "chat_type": "user"}, True, "unknown"),
+        ({"chat_id": "10001", "chat_type": "dialog"}, True, "unknown"),
+        ({"chat_id": "10001", "chat_type": "group"}, True, "unknown"),
+        ({"chat_id": 10001, "chat_type": "channel"}, True, "posted"),
+    ],
+    ids=(
+        "missing",
+        "null",
+        "non-object",
+        "missing-chat-id",
+        "malformed-chat-id",
+        "different-channel",
+        "missing-chat-type",
+        "null-chat-type",
+        "user-recipient",
+        "dialog-recipient",
+        "group-recipient",
+        "valid-selected-channel",
+    ),
+)
+@pytest.mark.asyncio
+async def test_max_adapter_requires_response_recipient_to_match_selected_channel(
+    monkeypatch, recipient, include_recipient, expected_status
+):
+    from tgfarm.s9_growth import adapters
+
+    FakeMAXClient.calls = []
+    message = {
+        "body": {"mid": "max-message-77"},
+        "url": "https://max.ru/news/channel/max-message-77",
+    }
+    if include_recipient:
+        message["recipient"] = recipient
+    FakeMAXClient.response_payload = {"message": message}
+    monkeypatch.setattr(adapters, "get_settings", lambda: SimpleNamespace(
+        max_access_token="max-private-token",
+        max_channel_id="10001",
+        max_channel_blocked=False,
+    ))
+
+    async def verify_permission(_token, _chat_id):
+        return {"id": "10001", "name": "News channel", "role": "admin"}
+
+    monkeypatch.setattr("tgfarm.max_api.select_max_chat", verify_permission)
+    monkeypatch.setattr("httpx.AsyncClient", FakeMAXClient)
+
+    result = await adapters.MaxAdapter().publish(_payload())
+
+    assert result.remote_id == "max-message-77"
+    if expected_status == "posted":
+        assert result.status == "posted"
+        assert result.url == "https://max.ru/news/channel/max-message-77"
+    else:
+        assert result.status == "unknown"
+        assert result.url is None
 
 
 @pytest.mark.asyncio
@@ -184,6 +252,7 @@ async def test_max_adapter_rejects_a_non_public_url_and_preserves_the_message_id
     FakeMAXClient.response_payload = {
         "message": {
             "body": {"mid": "max-message-77"},
+            "recipient": {"chat_id": 10001, "chat_type": "channel"},
             "url": "https://platform-api2.max.ru/messages/77",
         }
     }
@@ -261,7 +330,7 @@ async def test_max_adapter_caps_total_text_not_just_body(monkeypatch):
     FakeMAXClient.response_payload = {
         "message": {
             "body": {"mid": "max-message-77"},
-            "recipient": {"chat_id": 10001},
+            "recipient": {"chat_id": 10001, "chat_type": "channel"},
             "url": "https://max.ru/news/channel/max-message-77",
         }
     }

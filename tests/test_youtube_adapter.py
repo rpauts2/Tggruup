@@ -21,6 +21,7 @@ class FakeYouTubeClient:
     calls = []
     put_error = None
     location = "https://upload.youtube.com/session/123"
+    upload_payload = {"id": "dQw4w9WgXcQ"}
 
     def __init__(self, *args, **kwargs):
         pass
@@ -42,7 +43,7 @@ class FakeYouTubeClient:
         self.calls.append(("PUT", url, kwargs))
         if self.put_error:
             raise self.put_error
-        return FakeResponse({"id": "youtube-video-123"})
+        return FakeResponse(self.upload_payload)
 
 
 def settings(**overrides):
@@ -78,6 +79,7 @@ async def test_youtube_adapter_uses_resumable_upload_private_by_default(
     FakeYouTubeClient.calls = []
     FakeYouTubeClient.put_error = None
     FakeYouTubeClient.location = "https://upload.youtube.com/session/123"
+    FakeYouTubeClient.upload_payload = {"id": "dQw4w9WgXcQ"}
     monkeypatch.setattr(adapters, "get_settings", lambda: settings())
     monkeypatch.setattr(httpx, "AsyncClient", FakeYouTubeClient)
 
@@ -96,8 +98,8 @@ async def test_youtube_adapter_uses_resumable_upload_private_by_default(
     result = await adapters.ADAPTERS["youtube"].publish(payload)
 
     assert result.status == "posted"
-    assert result.remote_id == "youtube-video-123"
-    assert result.url == "https://www.youtube.com/watch?v=youtube-video-123"
+    assert result.remote_id == "dQw4w9WgXcQ"
+    assert result.url == "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
     init = next(call for call in FakeYouTubeClient.calls if call[0] == "POST")
     assert init[1] == adapters.ADAPTERS["youtube"].upload_url
     assert init[2]["params"] == {"uploadType": "resumable", "part": "snippet,status"}
@@ -195,4 +197,52 @@ async def test_youtube_adapter_rejects_untrusted_resumable_upload_destination(
     assert result.status == "failed"
     assert "invalid resumable-upload destination" in result.error
     assert not [call for call in FakeYouTubeClient.calls if call[0] == "PUT"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "response_id, expected_remote_id",
+    [
+        (None, None),
+        ("", None),
+        ("dQw4w9WgXcQ/evil", None),
+        ("dQw4w9WgXcQ?next=evil", None),
+        ("dQw4w9WgXcQ#fragment", None),
+        ("dQw4w9WgXcQ\n", None),
+        ("short-id", "short-id"),
+        ("A" * 12, "A" * 12),
+        ({"id": "dQw4w9WgXcQ"}, None),
+        (["dQw4w9WgXcQ"], None),
+    ],
+)
+async def test_youtube_adapter_rejects_unsafe_upload_ids_without_watch_url(
+    monkeypatch, video_file, response_id, expected_remote_id
+):
+    from tgfarm import youtube_oauth
+    from tgfarm.core.schemas import CrosspostPayload
+    from tgfarm.s9_growth import adapters
+
+    FakeYouTubeClient.calls = []
+    FakeYouTubeClient.put_error = None
+    FakeYouTubeClient.location = "https://upload.youtube.com/session/123"
+    FakeYouTubeClient.upload_payload = {"id": response_id}
+    monkeypatch.setattr(adapters, "get_settings", lambda: settings())
+    monkeypatch.setattr(httpx, "AsyncClient", FakeYouTubeClient)
+
+    async def token():
+        return "private-access-token"
+
+    monkeypatch.setattr(youtube_oauth, "get_valid_youtube_access_token", token)
+    result = await adapters.ADAPTERS["youtube"].publish(
+        CrosspostPayload(
+            platform="youtube",
+            title="Unsafe response",
+            text="Details",
+            video_path=str(video_file),
+        )
+    )
+
+    assert result.status == "unknown"
+    assert result.url is None
+    assert result.remote_id == expected_remote_id
 

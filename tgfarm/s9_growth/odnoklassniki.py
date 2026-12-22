@@ -20,6 +20,7 @@ log = get_logger(__name__)
 API_URL = "https://api.ok.ru/fb.do"
 MAX_TEXT = 5000
 MAX_VIDEO_BYTES = 1024 * 1024 * 1024
+MAX_TOPIC_ID_LENGTH = 128
 
 
 class OKAPIError(RuntimeError):
@@ -392,10 +393,20 @@ class OdnoklassnikiAdapter:
                 error=f"OK publication outcome is unclear ({type(exc).__name__}); check the group before retrying.",
             )
 
-        topic_id = str(result or "").strip('"') if result is not None else ""
+        raw_topic_id = result
         if isinstance(result, dict):
-            topic_id = str(result.get("id") or result.get("topic_id") or "")
-        if topic_id == "0":
+            raw_topic_id = result.get("id")
+            if raw_topic_id is None or raw_topic_id == "":
+                raw_topic_id = result.get("topic_id")
+
+        scalar_topic_id = (
+            str(raw_topic_id)
+            if isinstance(raw_topic_id, (str, int, float, bool))
+            else None
+        )
+        if (type(raw_topic_id) is int and raw_topic_id == 0) or (
+            type(raw_topic_id) is str and raw_topic_id == "0"
+        ):
             return CrosspostResult(
                 platform=self.platform,
                 status="permanent",
@@ -404,11 +415,23 @@ class OdnoklassnikiAdapter:
                     "request Publishing Widget/API approval from api-support@ok.ru."
                 ),
             )
-        if not topic_id:
+        topic_id = (
+            raw_topic_id
+            if type(raw_topic_id) is str
+            else str(raw_topic_id) if type(raw_topic_id) is int else ""
+        )
+        safe_topic_id = bool(
+            topic_id
+            and len(topic_id) <= MAX_TOPIC_ID_LENGTH
+            and topic_id.isascii()
+            and all(character.isalnum() or character in "_-" for character in topic_id)
+        )
+        if not safe_topic_id:
             return CrosspostResult(
                 platform=self.platform,
                 status="unknown",
-                error="OK returned no media topic ID; check the group before retrying.",
+                remote_id=scalar_topic_id or None,
+                error="OK returned no safe media topic ID; check the group before retrying.",
             )
         return CrosspostResult(
             platform=self.platform,

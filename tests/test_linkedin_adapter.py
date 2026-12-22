@@ -24,6 +24,7 @@ class FakeResponse:
 
 class FakeLinkedInPostClient:
     calls = []
+    response_headers = {"x-restli-id": "urn:li:share:555"}
 
     def __init__(self, *args, **kwargs):
         self.default_headers = kwargs.get("headers") or {}
@@ -36,7 +37,7 @@ class FakeLinkedInPostClient:
 
     async def post(self, url, **kwargs):
         self.calls.append((url, kwargs, self.default_headers))
-        return FakeResponse(headers={"x-restli-id": "urn:li:share:555"})
+        return FakeResponse(headers=dict(self.response_headers))
 
 
 @pytest.mark.asyncio
@@ -47,6 +48,7 @@ async def test_linkedin_adapter_publishes_member_text_post(monkeypatch):
     from tgfarm.s9_growth import adapters
 
     FakeLinkedInPostClient.calls = []
+    FakeLinkedInPostClient.response_headers = {"x-restli-id": "urn:li:share:555"}
     monkeypatch.setattr(
         adapters,
         "get_settings",
@@ -89,6 +91,39 @@ async def test_linkedin_adapter_publishes_member_text_post(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_linkedin_adapter_accepts_ugc_post_urn(monkeypatch):
+    import httpx
+
+    from tgfarm import linkedin_oauth
+    from tgfarm.s9_growth import adapters
+
+    monkeypatch.setattr(
+        adapters,
+        "get_settings",
+        lambda: SimpleNamespace(
+            linkedin_member_id="member-123",
+            linkedin_access_token="private-linkedin-token",
+            linkedin_member_name="TgFarm Demo",
+        ),
+    )
+
+    async def get_token():
+        return "private-linkedin-token"
+
+    monkeypatch.setattr(linkedin_oauth, "get_valid_linkedin_access_token", get_token)
+    FakeLinkedInPostClient.response_headers = {"x-restli-id": "urn:li:ugcPost:777"}
+    monkeypatch.setattr(httpx, "AsyncClient", FakeLinkedInPostClient)
+
+    result = await adapters.LinkedInAdapter().publish(
+        CrosspostPayload(platform="linkedin", title="Hello", text="Body")
+    )
+
+    assert result.status == "posted"
+    assert result.remote_id == "urn:li:ugcPost:777"
+    assert result.url == "https://www.linkedin.com/feed/update/urn:li:ugcPost:777/"
+
+
+@pytest.mark.asyncio
 async def test_linkedin_adapter_skips_without_connected_member(monkeypatch):
     from tgfarm.s9_growth import adapters
 
@@ -105,3 +140,53 @@ async def test_linkedin_adapter_skips_without_connected_member(monkeypatch):
         platform="linkedin", title="Hello", text="Body"
     ))
     assert result.status == "skipped"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("raw_id", "expected_remote_id"),
+    [
+        ([], None),
+        ({"id": 123}, None),
+        ("urn:li:person:123", "urn:li:person:123"),
+        ("urn:li:share:abc", "urn:li:share:abc"),
+        ("urn:li:share:123/evil", None),
+        ("urn:li:share:123?next=456", None),
+        ("urn:li:share:123#fragment", None),
+        ("https://evil.example/post/123", None),
+        (" urn:li:share:555 ", None),
+        ("urn:li:share:" + "9" * 21, "urn:li:share:" + "9" * 21),
+    ],
+)
+async def test_linkedin_rejects_unverified_post_identity_without_url(
+    monkeypatch, raw_id, expected_remote_id
+):
+    import httpx
+
+    from tgfarm import linkedin_oauth
+    from tgfarm.s9_growth import adapters
+
+    monkeypatch.setattr(
+        adapters,
+        "get_settings",
+        lambda: SimpleNamespace(
+            linkedin_member_id="member-123",
+            linkedin_access_token="private-linkedin-token",
+            linkedin_member_name="TgFarm Demo",
+        ),
+    )
+
+    async def get_token():
+        return "private-linkedin-token"
+
+    monkeypatch.setattr(linkedin_oauth, "get_valid_linkedin_access_token", get_token)
+    FakeLinkedInPostClient.response_headers = {"x-restli-id": raw_id}
+    monkeypatch.setattr(httpx, "AsyncClient", FakeLinkedInPostClient)
+
+    result = await adapters.LinkedInAdapter().publish(
+        CrosspostPayload(platform="linkedin", title="Hello", text="Body")
+    )
+
+    assert result.status == "unknown"
+    assert result.url is None
+    assert result.remote_id == expected_remote_id

@@ -31,6 +31,7 @@ class FakeOKClient:
     calls = []
     permissions = {"GROUP_CONTENT": True, "PHOTO_CONTENT": True, "VIDEO_CONTENT": True}
     publish_status = 200
+    publish_result = "topic-123"
 
     def __init__(self, *args, **kwargs):
         pass
@@ -58,7 +59,7 @@ class FakeOKClient:
             if method == "video.update":
                 return FakeResponse(None, content=b"")
             if method == "mediatopic.post":
-                return FakeResponse("topic-123", status_code=self.publish_status)
+                return FakeResponse(self.publish_result, status_code=self.publish_status)
             raise AssertionError("unexpected OK API method " + method)
         if url == "https://api.ok.ru/upload/photo":
             return FakeResponse({"photos": {"photo-encrypted-id": {"token": "photo-upload-token"}}})
@@ -246,6 +247,58 @@ async def test_ok_adapter_treats_zero_topic_id_as_unapproved_app(ok_settings, mo
     ))
     assert result.status == "permanent"
     assert "not approved" in (result.error or "").lower() or "не одобрено" in (result.error or "").lower()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("publish_result", "expected_remote_id"),
+    [
+        ("", None),
+        ("topic/123", "topic/123"),
+        ("topic?view=1", "topic?view=1"),
+        ("topic#fragment", "topic#fragment"),
+        ("topic.123", "topic.123"),
+        ("topic 123", "topic 123"),
+        ("topic%2F123", "topic%2F123"),
+        ("тема-123", "тема-123"),
+        ("x" * 129, "x" * 129),
+        ([], None),
+        ({"id": ["topic-123"]}, None),
+        (True, "True"),
+        (123.0, "123.0"),
+    ],
+)
+async def test_ok_adapter_rejects_unsafe_topic_ids_without_url(
+    ok_settings, monkeypatch, publish_result, expected_remote_id
+):
+    monkeypatch.setattr(FakeOKClient, "publish_result", publish_result)
+
+    result = await ok_settings.OdnoklassnikiAdapter().publish(CrosspostPayload(
+        platform="odnoklassniki",
+        title="Potentially posted",
+        text="Reconcile unsafe provider identifiers before retrying.",
+    ))
+
+    assert result.status == "unknown"
+    assert result.remote_id == expected_remote_id
+    assert result.url is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("publish_result", [0, {"id": 0}, {"topic_id": "0"}])
+async def test_ok_adapter_preserves_zero_topic_id_rejection(
+    ok_settings, monkeypatch, publish_result
+):
+    monkeypatch.setattr(FakeOKClient, "publish_result", publish_result)
+
+    result = await ok_settings.OdnoklassnikiAdapter().publish(CrosspostPayload(
+        platform="odnoklassniki",
+        title="Not approved yet",
+        text="The provider rejected group publishing with topic ID zero.",
+    ))
+
+    assert result.status == "permanent"
+    assert result.url is None
 
 
 @pytest.mark.asyncio

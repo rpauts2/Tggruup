@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
+import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -25,6 +26,32 @@ API_ROOT = "https://graph.instagram.com/v25.0"
 POLL_ATTEMPTS = 60
 POLL_DELAY_SECONDS = 5
 _INSTAGRAM_RATE_LIMIT_CODES = frozenset({4, 17, 32, 613})
+_INSTAGRAM_MEDIA_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+_INSTAGRAM_PERMALINK_RE = re.compile(r"^/(?:p|reel)/[A-Za-z0-9_-]{1,128}/?$")
+
+
+def _verified_instagram_permalink(value: object) -> str | None:
+    """Accept only a canonical public post/Reel permalink on Instagram."""
+    if not isinstance(value, str):
+        return None
+    candidate = value.strip()
+    try:
+        parsed = urlsplit(candidate)
+        port = parsed.port
+    except ValueError:
+        return None
+    if (
+        parsed.scheme.lower() != "https"
+        or parsed.hostname not in {"instagram.com", "www.instagram.com"}
+        or parsed.username is not None
+        or parsed.password is not None
+        or port not in (None, 443)
+        or parsed.query
+        or parsed.fragment
+        or not _INSTAGRAM_PERMALINK_RE.fullmatch(parsed.path)
+    ):
+        return None
+    return candidate
 
 
 def _http_result(platform: str, exc: BaseException, operation: str) -> CrosspostResult:
@@ -325,19 +352,20 @@ class InstagramAdapter:
                     headers=headers,
                 )
                 published.raise_for_status()
-                media_id = str((published.json() or {}).get("id") or "")
+                publish_payload = published.json()
+                raw_media_id = publish_payload.get("id") if isinstance(publish_payload, dict) else None
+                media_id = raw_media_id.strip() if isinstance(raw_media_id, str) else ""
             except Exception as exc:
                 return _http_result(self.platform, exc, "publish")
 
-            if not media_id:
+            if not _INSTAGRAM_MEDIA_ID_RE.fullmatch(media_id):
                 return CrosspostResult(
                     platform=self.platform,
                     status="unknown",
                     remote_id=creation_id,
-                    error="Instagram accepted the publish request without a verifiable media ID.",
+                    error="Instagram accepted the publish request without a valid media ID; reconcile before retrying.",
                 )
 
-            permalink = None
             try:
                 lookup = await client.get(
                     f"{API_ROOT}/{media_id}",
@@ -345,9 +373,32 @@ class InstagramAdapter:
                     headers=headers,
                 )
                 lookup.raise_for_status()
-                permalink = str((lookup.json() or {}).get("permalink") or "") or None
+                lookup_payload = lookup.json()
             except Exception as exc:
                 log.warning("Instagram permalink lookup failed (%s)", type(exc).__name__)
+                return CrosspostResult(
+                    platform=self.platform,
+                    status="unknown",
+                    remote_id=media_id,
+                    error="Instagram accepted the publish request, but its public permalink could not be verified; reconcile before retrying.",
+                )
+
+            if not isinstance(lookup_payload, dict):
+                return CrosspostResult(
+                    platform=self.platform,
+                    status="unknown",
+                    remote_id=media_id,
+                    error="Instagram returned a malformed media lookup after publish; reconcile before retrying.",
+                )
+            lookup_id = lookup_payload.get("id")
+            permalink = _verified_instagram_permalink(lookup_payload.get("permalink"))
+            if not isinstance(lookup_id, str) or lookup_id.strip() != media_id or permalink is None:
+                return CrosspostResult(
+                    platform=self.platform,
+                    status="unknown",
+                    remote_id=media_id,
+                    error="Instagram media identity or public permalink could not be verified; reconcile before retrying.",
+                )
 
         return CrosspostResult(
             platform=self.platform,

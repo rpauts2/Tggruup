@@ -208,8 +208,9 @@ class PinterestAdapter:
                     error=redact_sensitive_text(exc, limit=260) or "Pinterest media upload failed.",
                 )
 
+            board_id = str(settings.pinterest_board_id).strip()
             body = {
-                "board_id": str(settings.pinterest_board_id).strip(),
+                "board_id": board_id,
                 "title": title or description[:self.max_title],
                 "description": description,
                 "media_source": media_source,
@@ -227,12 +228,31 @@ class PinterestAdapter:
             except Exception as exc:
                 return _error_result(exc, "create_pin")
 
-        pin_id = str(result.get("id") or "") if isinstance(result, dict) else ""
-        if not pin_id:
+        raw_pin_id = result.get("id") if isinstance(result, dict) else None
+        pin_id = (
+            str(raw_pin_id)
+            if isinstance(raw_pin_id, (str, int)) and not isinstance(raw_pin_id, bool)
+            else ""
+        )
+        canonical_pin_id = (
+            (type(raw_pin_id) is int and raw_pin_id > 0)
+            or (
+                type(raw_pin_id) is str
+                and raw_pin_id.isascii()
+                and raw_pin_id.isdecimal()
+                and not raw_pin_id.startswith("0")
+            )
+        )
+        response_board_id = result.get("board_id") if isinstance(result, dict) else None
+        if not canonical_pin_id or response_board_id != board_id:
             return CrosspostResult(
                 platform=self.platform,
                 status="unknown",
-                error="Pinterest accepted the create request without returning a Pin ID; reconcile before retrying.",
+                remote_id=pin_id or None,
+                error=(
+                    "Pinterest accepted the create request without confirming a safe Pin ID "
+                    "on the selected board; reconcile before retrying."
+                ),
             )
         return CrosspostResult(
             platform=self.platform,

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -18,6 +19,18 @@ log = get_logger(__name__)
 GRAPH_ROOT = "https://graph.facebook.com/v26.0"
 POLL_ATTEMPTS = 60
 POLL_DELAY_SECONDS = 5
+
+
+def _numeric_graph_id(value: object) -> str | None:
+    """Return a safe decimal Graph object ID, preserving no URL syntax."""
+    candidate = str(value or "").strip()
+    return candidate if re.fullmatch(r"[0-9]+", candidate) else None
+
+
+def _page_post_id(value: object, page_id: str) -> str | None:
+    """Validate the Graph post ID shape and bind it to the configured Page."""
+    candidate = str(value or "").strip()
+    return candidate if re.fullmatch(rf"{re.escape(page_id)}_[0-9]+", candidate) else None
 
 
 def _error_result(exc: BaseException, operation: str) -> CrosspostResult:
@@ -152,12 +165,14 @@ class FacebookPageAdapter:
                     )
                     response.raise_for_status()
                     result = response.json() or {}
-                    video_id = str(result.get("id") or "")
+                    raw_video_id = str(result.get("id") or "").strip()
+                    video_id = _numeric_graph_id(raw_video_id)
                     if not video_id:
                         return CrosspostResult(
                             platform=self.platform,
                             status="unknown",
-                            error="Facebook accepted the video upload without returning a video ID.",
+                            remote_id=raw_video_id or None,
+                            error="Facebook accepted the video upload without a verifiable video ID.",
                         )
                 except Exception as exc:
                     return _error_result(exc, "video")
@@ -172,6 +187,17 @@ class FacebookPageAdapter:
                         )
                         status_response.raise_for_status()
                         status_payload = status_response.json() or {}
+                        checked_video_id = _numeric_graph_id(status_payload.get("id"))
+                        if checked_video_id != video_id:
+                            return CrosspostResult(
+                                platform=self.platform,
+                                status="unknown",
+                                remote_id=video_id,
+                                error=(
+                                    "Facebook video status did not confirm the uploaded video ID; "
+                                    "check the Page before retrying."
+                                ),
+                            )
                         status_obj = status_payload.get("status") or {}
                         video_status = str(status_obj.get("video_status") or "").lower()
                         if video_status == "ready":
@@ -237,20 +263,21 @@ class FacebookPageAdapter:
                     result = response.json() or {}
                 except Exception as exc:
                     return _error_result(exc, "photo")
-                photo_id = str(result.get("id") or "")
-                post_id = str(result.get("post_id") or "")
-                remote_id = post_id or photo_id
-                if not remote_id:
+                photo_id = str(result.get("id") or "").strip()
+                raw_post_id = str(result.get("post_id") or "").strip()
+                post_id = _page_post_id(raw_post_id, page_id)
+                if not post_id:
                     return CrosspostResult(
                         platform=self.platform,
                         status="unknown",
-                        error="Facebook accepted the photo request without returning a post ID.",
+                        remote_id=raw_post_id or photo_id or None,
+                        error="Facebook accepted the photo request without a verifiable Page post ID.",
                     )
                 return CrosspostResult(
                     platform=self.platform,
                     status="posted",
-                    remote_id=remote_id,
-                    url=f"https://www.facebook.com/{remote_id}" if "_" in remote_id else None,
+                    remote_id=post_id,
+                    url=f"https://www.facebook.com/{post_id}",
                 )
 
             data = {"message": message}
@@ -266,12 +293,14 @@ class FacebookPageAdapter:
                 result = response.json() or {}
             except Exception as exc:
                 return _error_result(exc, "feed")
-        post_id = str(result.get("id") or "")
+        raw_post_id = str(result.get("id") or "").strip()
+        post_id = _page_post_id(raw_post_id, page_id)
         if not post_id:
             return CrosspostResult(
                 platform=self.platform,
                 status="unknown",
-                error="Facebook accepted the feed post without returning an ID.",
+                remote_id=raw_post_id or None,
+                error="Facebook accepted the feed post without a verifiable Page post ID.",
             )
         return CrosspostResult(
             platform=self.platform,

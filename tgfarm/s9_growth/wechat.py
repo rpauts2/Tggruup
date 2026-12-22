@@ -308,11 +308,29 @@ class WeChatOfficialAccountAdapter:
                     status_data = self._check_response(status_response.json())
                 except Exception:
                     return CrosspostResult(platform=self.platform, status='scheduled', remote_id=publish_id, error='WeChat accepted the publish job; status polling is temporarily unavailable.')
+                raw_publish_status = status_data.get('publish_status', -1)
                 try:
-                    publish_status = int(status_data.get('publish_status', -1))
+                    publish_status = int(raw_publish_status)
                 except (TypeError, ValueError):
                     publish_status = -1
-                if publish_status == 0:
+                if publish_status == 0 and type(raw_publish_status) is not int:
+                    raw_article_id = status_data.get('article_id')
+                    article_id = (
+                        str(raw_article_id).strip()
+                        if isinstance(raw_article_id, (str, int)) and not isinstance(raw_article_id, bool)
+                        else ''
+                    )
+                    return CrosspostResult(
+                        platform=self.platform,
+                        status='unknown',
+                        remote_id=article_id or publish_id,
+                        error='WeChat returned a malformed non-integer publish_status; reconcile in MP admin before retrying.',
+                    )
+                # `bool` is an `int` subclass in Python.  Treat only an actual
+                # integer zero as the provider's completed-success sentinel so
+                # malformed JSON such as `publish_status: false` cannot become
+                # a published result after coercion.
+                if type(raw_publish_status) is int and publish_status == 0:
                     details = status_data.get('article_detail')
                     items = details.get('item') if isinstance(details, dict) else None
                     first = items[0] if isinstance(items, list) and items and isinstance(items[0], dict) else {}

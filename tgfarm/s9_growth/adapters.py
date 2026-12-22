@@ -284,6 +284,33 @@ class MaxAdapter:
                         "check the destination before authorizing a retry."
                     ),
                 )
+            recipient = message.get("recipient")
+            recipient_chat_type = (
+                recipient.get("chat_type") if isinstance(recipient, dict) else None
+            )
+            raw_recipient_chat_id = (
+                recipient.get("chat_id") if isinstance(recipient, dict) else None
+            )
+            recipient_chat_id = (
+                str(raw_recipient_chat_id).strip()
+                if isinstance(raw_recipient_chat_id, (int, str))
+                and not isinstance(raw_recipient_chat_id, bool)
+                else ""
+            )
+            if (
+                recipient_chat_type != "channel"
+                or not recipient_chat_id
+                or recipient_chat_id != str(channel).strip()
+            ):
+                return CrosspostResult(
+                    platform=self.platform,
+                    status="unknown",
+                    remote_id=message_id,
+                    error=(
+                        "MAX returned a message ID without confirming the selected destination. "
+                        "Reconcile the chat before retrying."
+                    ),
+                )
             from tgfarm.s7_publish import _verified_material_url
 
             published_url = _verified_material_url("max", message.get("url"))
@@ -1034,8 +1061,46 @@ class ThreadsAdapter:
         user_id, token, _username = self._credentials()
         return bool(user_id and token)
 
+    @staticmethod
+    def _verified_permalink(permalink: object, username: str) -> str | None:
+        if (
+            not isinstance(permalink, str)
+            or permalink != permalink.strip()
+            or any(ord(character) <= 0x20 or ord(character) == 0x7F for character in permalink)
+            or "?" in permalink
+            or "#" in permalink
+        ):
+            return None
+        if not username or not re.fullmatch(r"[A-Za-z0-9._]+", username):
+            return None
+
+        from urllib.parse import urlsplit
+
+        try:
+            parsed = urlsplit(permalink)
+            port = parsed.port
+        except ValueError:
+            return None
+
+        if (
+            parsed.scheme != "https"
+            or parsed.hostname != "www.threads.com"
+            or parsed.netloc not in {"www.threads.com", "www.threads.com:443"}
+            or parsed.username is not None
+            or parsed.password is not None
+            or port not in {None, 443}
+            or parsed.query
+            or parsed.fragment
+        ):
+            return None
+
+        path_pattern = rf"/@{re.escape(username)}/post/[A-Za-z0-9_-]{{1,128}}"
+        if not re.fullmatch(path_pattern, parsed.path):
+            return None
+        return permalink
+
     async def publish(self, payload: CrosspostPayload) -> CrosspostResult:
-        user_id, saved_token, _username = self._credentials()
+        user_id, saved_token, username = self._credentials()
         if not user_id or not saved_token:
             return CrosspostResult(platform=self.platform, status="skipped")
         import httpx
@@ -1077,29 +1142,57 @@ class ThreadsAdapter:
                     data={"creation_id": creation_id, "access_token": token},
                 )
                 publish_response.raise_for_status()
-                published_payload = publish_response.json()
+                try:
+                    published_payload = publish_response.json()
+                except Exception:  # noqa: BLE001 - successful publish may have an unreadable body
+                    published_payload = None
+                if not isinstance(published_payload, dict):
+                    return CrosspostResult(
+                        platform=self.platform,
+                        status="unknown",
+                        remote_id=creation_id,
+                        error=(
+                            "Threads accepted publish request but returned malformed confirmation; "
+                            "reconcile using the container ID before retrying."
+                        ),
+                    )
                 remote_id = str(published_payload.get("id") or "")
                 if not remote_id:
                     # A success-shaped response without an ID cannot safely be retried.
                     return CrosspostResult(
                         platform=self.platform, status="unknown",
+                        remote_id=creation_id,
                         error="Threads accepted publish request but returned no post ID; reconcile before retrying.",
                     )
 
-                permalink = None
+                lookup_payload = None
                 try:
                     permalink_response = await client.get(
                         f"{self.graph_url}/{remote_id}",
                         params={"fields": "id,permalink", "access_token": token},
                     )
-                    if permalink_response.status_code < 400:
-                        permalink = permalink_response.json().get("permalink")
+                    if 200 <= permalink_response.status_code < 300:
+                        candidate = permalink_response.json()
+                        if isinstance(candidate, dict):
+                            lookup_payload = candidate
                 except Exception:  # noqa: BLE001 - lookup is best effort after confirmed publish
-                    permalink = None
-                url = (
-                    str(permalink) if isinstance(permalink, str) and permalink.startswith("https://")
-                    else None
-                )
+                    lookup_payload = None
+                url = None
+                if (
+                    isinstance(lookup_payload, dict)
+                    and lookup_payload.get("id") == remote_id
+                ):
+                    url = self._verified_permalink(lookup_payload.get("permalink"), username)
+                if url is None:
+                    return CrosspostResult(
+                        platform=self.platform,
+                        status="unknown",
+                        remote_id=remote_id,
+                        error=(
+                            "Threads published the post but its canonical URL could not be verified. "
+                            "Reconcile before retrying."
+                        ),
+                    )
                 return CrosspostResult(
                     platform=self.platform, status="posted", remote_id=remote_id, url=url,
                 )
@@ -1114,6 +1207,31 @@ class ThreadsAdapter:
 
 
 # ------------------------------------------------------------------ LinkedIn
+LINKEDIN_MAX_POST_ID_DIGITS = 20
+_LINKEDIN_SAFE_RAW_ID = re.compile(r"[A-Za-z0-9:._-]{1,256}\Z")
+_LINKEDIN_POST_URN = re.compile(
+    rf"urn:li:(?:share|ugcPost):[0-9]{{1,{LINKEDIN_MAX_POST_ID_DIGITS}}}\Z"
+)
+
+
+def _linkedin_safe_raw_id(value: object) -> str | None:
+    """Keep a scalar provider ID for reconciliation without accepting URL syntax."""
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        return None
+    candidate = str(value)
+    if isinstance(value, str) and candidate != candidate.strip():
+        return None
+    if not _LINKEDIN_SAFE_RAW_ID.fullmatch(candidate):
+        return None
+    return candidate
+
+
+def _linkedin_post_urn(value: object) -> str | None:
+    """Return only the post URN forms supported by the Posts API."""
+    candidate = _linkedin_safe_raw_id(value)
+    return candidate if candidate and _LINKEDIN_POST_URN.fullmatch(candidate) else None
+
+
 class LinkedInAdapter:
     """Publish native text posts as the connected LinkedIn member."""
 
@@ -1191,12 +1309,18 @@ class LinkedInAdapter:
             ) as client:
                 response = await client.post(self.api_url, json=post)
                 response.raise_for_status()
-                remote_id = str(response.headers.get("x-restli-id") or "").strip()
+                raw_remote_id = response.headers.get("x-restli-id")
+                safe_remote_id = _linkedin_safe_raw_id(raw_remote_id)
+                remote_id = _linkedin_post_urn(raw_remote_id)
                 if not remote_id:
                     return CrosspostResult(
                         platform=self.platform,
                         status="unknown",
-                        error="LinkedIn accepted the request without a post ID; reconcile before retrying.",
+                        remote_id=safe_remote_id,
+                        error=(
+                            "LinkedIn accepted the request without a supported post ID; "
+                            "reconcile before retrying."
+                        ),
                     )
                 # LinkedIn post IDs are returned as URNs, e.g. urn:li:share:... .
                 url = f"https://www.linkedin.com/feed/update/{remote_id}/"
@@ -1218,6 +1342,26 @@ class LinkedInAdapter:
 
 
 # ------------------------------------------------------------------- YouTube
+_YOUTUBE_SAFE_RAW_ID = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
+_YOUTUBE_VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}\Z")
+
+
+def _youtube_safe_raw_id(value: object) -> str | None:
+    """Keep a bounded scalar upload ID for reconciliation without URL syntax."""
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        return None
+    candidate = str(value)
+    if isinstance(value, str) and candidate != candidate.strip():
+        return None
+    return candidate if _YOUTUBE_SAFE_RAW_ID.fullmatch(candidate) else None
+
+
+def _youtube_video_id(value: object) -> str | None:
+    """Return only canonical 11-character YouTube video IDs."""
+    candidate = _youtube_safe_raw_id(value)
+    return candidate if candidate and _YOUTUBE_VIDEO_ID.fullmatch(candidate) else None
+
+
 class YouTubeAdapter:
     """Resumable upload of an original MP4 to the OAuth-connected YouTube channel."""
 
@@ -1467,11 +1611,14 @@ class YouTubeAdapter:
                 retry_after_seconds=crosspost_retry_after_seconds(exc),
             )
 
-        video_id = str(body.get("id") or "") if isinstance(body, dict) else ""
+        raw_video_id = body.get("id") if isinstance(body, dict) else None
+        safe_remote_id = _youtube_safe_raw_id(raw_video_id)
+        video_id = _youtube_video_id(raw_video_id)
         if not video_id:
             return CrosspostResult(
                 platform=self.platform,
                 status="unknown",
+                remote_id=safe_remote_id,
                 error="YouTube returned no video ID after upload; reconcile in YouTube Studio before retrying.",
             )
         return CrosspostResult(
