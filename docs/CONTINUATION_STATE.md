@@ -716,3 +716,10 @@ process restart, production write, CI or push was performed.
 - Queue entries P56-A/B are now `INTEGRATED`; queue validation reports 132 tasks/0 problems. Ledger is 125/129 non-cancelled tasks (96.9%); capability counts remain 21/32 `publish` (65.6%). Neither is production readiness.
 - Frozen full suite after P56: 5544 passed, 0 failed, 33 skipped, 4 xfailed, 2 warnings in 830.70s, native exit 0. Preflight passed: compileall, Node syntax, queue check, secret scan (two key-shaped literals only in ignored `.env`), and `git diff --check`.
 - Next: final full-diff review and fresh `github/main` head check, commit one logical wave, push only to `github/main`, then inspect remote CI. No live provider call, publication, production DB write, or process restart occurred.
+
+## Checkpoint - 2026-12-22 P57-A/B active
+
+- P57-A: run 50985628285 had Linux success; Windows job 157403850688 was cancelled at the 30-minute job boundary. Pytest reached 91% and was interrupted after **5131 passed, 4 xfailed** in 1717.76s. The prior Windows run 50966108950 completed **5548 passed, 15 skipped, 4 xfailed** in 1123.53s, then smoke and desktop packaging; whole job took about 21 minutes. The latest runner was about 1.53x slower through 90%, with no red test evidence.
+- The Windows job timeout is now 60 minutes. P57-A remains RUNNING until a fresh remote run completes both Linux and Windows jobs, smoke, and packaged build checks.
+- P57-B is assigned to /root/next_queue_candidate with exclusive paths tgfarm/s9_growth/__init__.py and tests/test_crosspost_delivery_budget.py. Target: RED-first test and final pre-send destination-enabled recheck through the scheduler crosspost consumer.
+- Queue validation before P57-B registration was 133 tasks/0 problems; re-run after registration. Local P56 suite remains **5544 passed, 0 failed, 33 skipped, 4 xfailed, 2 warnings in 830.70s**. No live provider call, publication, production DB write, or process restart occurred.

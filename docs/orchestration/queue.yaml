@@ -5567,3 +5567,86 @@ tasks:
     integration_status: INTEGRATED
     next_action: 'Accepted offline; full regression and preflight pass, pending final delivery checks.'
 
+  - id: P57-A
+    title: Give Windows CI enough time for the full regression and desktop build
+    description: >-
+      The Windows job reached the 30-minute job deadline while pytest was at 91%
+      (5131 passed, 4 xfailed); the offline smoke and packaged desktop checks
+      did not run. Raise the job budget and verify a complete remote run.
+    priority: high
+    category: reliability
+    status: RUNNING
+    owner_role: CI Reliability Engineer
+    owner_agent: coordinator
+    base_sha: 898c3c12296ac55052e81e88565fc34483913648
+    worktree: .
+    branch: main
+    allowed_paths:
+      - .github/workflows/ci.yml
+      - docs/orchestration/queue.yaml
+      - docs/WORKPLAN_20261222.md
+      - docs/CONTINUATION_STATE.md
+    depends_on: [P56-A, P56-B]
+    blocked_by: []
+    p_refs: []
+    acceptance: >-
+      Windows CI has at least 60 minutes; the full Windows test suite, offline
+      smoke cycle, build identity checks, and desktop packaging all finish in a
+      new remote run without cancellation. Preserve offline/dry environment and
+      record exact job evidence.
+    test_commands:
+      - "python -m compileall -q tgfarm tests"
+      - "node --check tgfarm/ui/app.js"
+      - "python tools/check_platform_increment.py"
+      - "GitHub Actions CI run on github/main: inspect test and windows jobs"
+    retry_count: 0
+    attempt_limit: 2
+    started_at: '2026-12-22T09:41:05+03:00'
+    updated_at: '2026-12-22T09:41:05+03:00'
+    completed_at: null
+    evidence:
+      - 'OBSERVED: run 50985628285 Windows job reached timeout at 91% pytest progress; no failing assertion was reported.'
+    review_status: SELF_CHECKED_BY_COORDINATOR
+    integration_status: RUNNING
+    next_action: 'Validate the workflow diff and inspect a fresh remote CI run.'
+
+  - id: P57-B
+    title: Recheck destination switch immediately before scheduled crosspost delivery
+    description: >-
+      crosspost_post checks platform enablement before durable claim, then awaits
+      preparation before calling the adapter. A destination disabled during that
+      preparation must not receive the post.
+    priority: high
+    category: reliability
+    status: RUNNING
+    owner_role: Integrations Engineer
+    owner_agent: /root/next_queue_candidate
+    base_sha: 898c3c12296ac55052e81e88565fc34483913648
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/s9_growth/__init__.py
+      - tests/test_crosspost_delivery_budget.py
+    depends_on: []
+    blocked_by: []
+    p_refs: []
+    acceptance: >-
+      Add RED coverage proving a destination disabled during awaited post-claim
+      preparation results in one durable skipped outcome and zero adapter calls.
+      Add a final enabled-state recheck immediately before adapter delivery while
+      preserving durable claim, timeout, approval, and unknown-no-replay behavior.
+      Verify the crosspost skipped/deadline consumer seam; offline fixtures only.
+    test_commands:
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_crosspost_delivery_budget.py"
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_crosspost_delivery_budget.py tests/test_crosspost_skipped.py tests/test_crosspost_publish_deadline.py"
+    retry_count: 0
+    attempt_limit: 1
+    started_at: '2026-12-22T09:42:00+03:00'
+    updated_at: '2026-12-22T09:42:00+03:00'
+    completed_at: null
+    evidence:
+      - 'CODE_VERIFIED: audit found an entry switch check and durable claim before awaited preparation, but no final switch recheck before adapter delivery.'
+    review_status: PENDING
+    integration_status: RUNNING
+    next_action: 'Read the full scheduler crosspost implementation and assigned tests, then add a failing pre-send switch-race test before code.'
+
