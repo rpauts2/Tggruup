@@ -698,3 +698,21 @@ process restart, production write, CI or push was performed.
 - Frozen full suite after product edits stopped: 5530 passed, 0 failed, 33 skipped, 4 xfailed, 2 warnings in 770.84s, native exit code 0. The warnings are existing Starlette/httpx request-cookie deprecations.
 - No live provider request, publication, production DB write, or process restart occurred. Telegram/VC.ru/Telegraph live behavior and public URL reachability remain UNKNOWN.
 - Next: final full-diff review and fresh github/main head check; commit one logical wave, push only to github/main, then inspect remote CI.
+
+## Checkpoint - 2026-12-22 P55 delivery accepted; P56-A active
+
+- P55 wave commit `d7742ec79179cdfa5c7d7699c04ab90958d8fbf7` is pushed to `github/main`. Local `main` is clean and aligned with `github/main`.
+- GitHub Actions run `50966108950` is complete: Linux `test` success and Windows success. Frozen local full suite: 5530 passed, 0 failed, 33 skipped, 4 xfailed, 2 warnings/770.84s. Queue was 130/0 before P56 registration.
+- Task ledger is 123 closed among 129 non-cancelled tasks (95.3% ledger progress, after P56-A/B registration); capability registry declares 21/32 destinations `publish` (65.6%). Neither number measures live production readiness. Live provider behavior is still `UNKNOWN`.
+- P56-A is RUNNING with only `tgfarm/s3_router/__init__.py` and `tests/test_router_llm_payload.py` assigned. Target: validate route identity/score and collapse duplicate cluster/channel routes. RED tests precede implementation. No live calls, production DB writes, process restarts, or publication.
+- P56-A ownership was stale at resume; it is reactivated under `/root/implement_s3_route_validation`. The assigned test file was absent at handoff and must be created RED-first.
+- P56-B is RUNNING under the coordinator for direct TikTok/Douyin publishing: a final platform-enabled recheck is missing after awaited lookups and durable claim creation. Tests must prove disabling either destination at that point records `skipped` and prevents provider calls.
+- Next: accept P56-A and P56-B with focused tests and consumer seams, freeze edits, and run one full suite. Then complete preflight, commit/push to `github/main`, and inspect remote CI; blocked OPS observations remain owner-controlled.
+- Plan: [WORKPLAN_20261222.md](WORKPLAN_20261222.md).
+
+## Checkpoint - 2026-12-22 P56-A/B accepted offline
+
+- P56-A and P56-B have passed independent review and coordinator consumer-seam checks. Focused results: P56-A 127 passed/0 failed/1 warning/6.10s; P56-B 15 passed/0 failed/1 warning/2.90s.
+- Queue entries P56-A/B are now `INTEGRATED`; queue validation reports 132 tasks/0 problems. Ledger is 125/129 non-cancelled tasks (96.9%); capability counts remain 21/32 `publish` (65.6%). Neither is production readiness.
+- Frozen full suite after P56: 5544 passed, 0 failed, 33 skipped, 4 xfailed, 2 warnings in 830.70s, native exit 0. Preflight passed: compileall, Node syntax, queue check, secret scan (two key-shaped literals only in ignored `.env`), and `git diff --check`.
+- Next: final full-diff review and fresh `github/main` head check, commit one logical wave, push only to `github/main`, then inspect remote CI. No live provider call, publication, production DB write, or process restart occurred.

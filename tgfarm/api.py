@@ -6040,6 +6040,14 @@ def create_app(with_scheduler: bool = False) -> FastAPI:
         attempt = await io(begin_crosspost, post_public_id, "tiktok")
         if attempt is None:
             raise HTTPException(409, "Для этого поста уже есть доставка/блокировка. Проверь историю TikTok перед повтором.")
+        if not is_platform_enabled("tiktok"):
+            result = CrosspostResult(
+                platform="tiktok",
+                status="skipped",
+                error="TikTok был выключен до отправки видео.",
+            )
+            await io(log_result, post_public_id, result, attempt)
+            raise HTTPException(409, "TikTok был выключен до отправки. Видео не отправлялось.")
         try:
             result = await publish_tiktok_video(
                 video_path,
@@ -6150,6 +6158,14 @@ def create_app(with_scheduler: bool = False) -> FastAPI:
         attempt = await io(begin_crosspost, post_public_id, "douyin")
         if attempt is None:
             raise HTTPException(409, "Для этого поста уже есть доставка или блокировка. Проверь историю Douyin перед повтором.")
+        if not is_platform_enabled("douyin"):
+            result = CrosspostResult(
+                platform="douyin",
+                status="skipped",
+                error="Douyin был выключен до создания видео.",
+            )
+            await io(log_result, post_public_id, result, attempt)
+            raise HTTPException(409, "Douyin был выключен до отправки. Видео не создавалось.")
         try:
             result = await publish_douyin_video(video_path, caption=request.caption)
         except Exception as exc:  # noqa: BLE001

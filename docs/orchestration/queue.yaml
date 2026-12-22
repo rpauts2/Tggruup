@@ -5484,3 +5484,86 @@ tasks:
     integration_status: INTEGRATED
     next_action: 'Accepted offline; freeze this wave for final preflight and one full regression.'
 
+  - id: P56-A
+    title: Validate S3 LLM route payloads before planning
+    description: "Malformed scores must not crash S3 routing, non-finite scores must not bypass thresholds, and duplicate channel routes must not create duplicate plans."
+    priority: high
+    category: reliability
+    status: INTEGRATED
+    owner_role: Integrations Engineer
+    owner_agent: coordinator
+    base_sha: d7742ec79179cdfa5c7d7699c04ab90958d8fbf7
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/s3_router/__init__.py
+      - tests/test_router_llm_payload.py
+    depends_on: []
+    blocked_by: []
+    p_refs: []
+    acceptance: "Add RED tests first for malformed/non-finite/out-of-range LLM route scores and duplicate routes for one available channel. S3 must not raise on malformed route entries, only create routes with a valid available string channel_id and finite score in [0,1], and create at most one ChannelPlan per (cluster, channel), choosing the highest valid score with stable first-entry tie behavior. Keep existing angle/fallback and capability behavior intact. Verify classify_niche is consumed by plan_cluster. No live calls, production DB writes, or process restarts."
+    test_commands:
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_router_llm_payload.py"
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_router_llm_payload.py tests/test_router_capability.py tests/test_router_skips_api.py tests/test_pipeline.py"
+    retry_count: 0
+    attempt_limit: 1
+    started_at: '2026-12-22T07:00:00+03:00'
+    updated_at: '2026-12-22T08:33:51+03:00'
+    completed_at: '2026-12-22T08:33:51+03:00'
+    evidence:
+      - 'TEST_VERIFIED: RED route-payload contract tests failed on the previous code, including malformed values and duplicate plans; implementation was added after RED.'
+      - 'CODE_VERIFIED: routes now require a configured string channel_id and finite non-boolean numeric score in [0,1]; duplicate channel routes collapse to the highest score with stable first-route tie behavior. Empty valid output uses the existing deterministic keyword fallback.'
+      - 'TEST_VERIFIED: focused router payload, capability, API-skip and pipeline consumer seam: 127 passed/0 failed/1 warning/6.10s.'
+      - 'REVIEW_VERIFIED: independent P56-A diff review found no blocker.'
+      - 'UNKNOWN: live LLM route payload distribution and live destination behavior were not exercised.'
+      - 'TEST_VERIFIED: frozen full suite after P56: 5544 passed/0 failed/33 skipped/4 xfailed/2 warnings/830.70s.'
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: INTEGRATED
+    next_action: 'Accepted offline; full regression and preflight pass, pending final delivery checks.'
+
+  - id: P56-B
+    title: Recheck TikTok and Douyin switch before direct publish
+    description: >-
+      Both direct video endpoints check destination enablement at entry, then
+      await lookups and durable claim creation before the external side effect.
+      Disabling a destination during those awaits must stop submission.
+    priority: high
+    category: reliability
+    status: INTEGRATED
+    owner_role: Integrations Engineer
+    owner_agent: /root
+    base_sha: d7742ec79179cdfa5c7d7699c04ab90958d8fbf7
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/api.py
+      - tests/test_publish_platform_switch_race.py
+    depends_on: []
+    blocked_by: []
+    p_refs: []
+    acceptance: >-
+      Add RED endpoint tests for TikTok and Douyin that switch platform enablement
+      from true to false during an awaited lookup. Immediately after the durable
+      begin_crosspost claim and before calling the provider, recheck the switch.
+      If disabled, journal exactly one skipped result, return HTTP 409, and make
+      no provider call. Preserve explicit consent, live-mode, durable claim, and
+      unknown-no-replay behavior. No live calls or production writes.
+    test_commands:
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_publish_platform_switch_race.py"
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_publish_platform_switch_race.py tests/test_reddit_scout.py"
+    retry_count: 0
+    attempt_limit: 1
+    started_at: '2026-12-22T07:19:33+03:00'
+    updated_at: '2026-12-22T08:33:51+03:00'
+    completed_at: '2026-12-22T08:33:51+03:00'
+    evidence:
+      - 'TEST_VERIFIED: RED endpoint tests failed before the final TikTok/Douyin enabled-state checks were added.'
+      - 'CODE_VERIFIED: each direct video endpoint rechecks destination enablement after durable claim and before the provider call; when disabled it records skipped and returns 409 without calling the provider.'
+      - 'TEST_VERIFIED: TikTok/Douyin race tests plus Reddit switch seam: 15 passed/0 failed/1 warning/2.90s.'
+      - 'REVIEW_VERIFIED: independent P56-B review accepted the switch timing and no-provider-call behavior. New endpoint tests stub log_result; existing journal tests cover the persistence writer.'
+      - 'UNKNOWN: live TikTok/Douyin provider behavior was not exercised.'
+      - 'TEST_VERIFIED: frozen full suite after P56: 5544 passed/0 failed/33 skipped/4 xfailed/2 warnings/830.70s.'
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: INTEGRATED
+    next_action: 'Accepted offline; full regression and preflight pass, pending final delivery checks.'
+

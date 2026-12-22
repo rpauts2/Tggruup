@@ -9,6 +9,7 @@ away in S5.
 
 from __future__ import annotations
 
+import math
 import random
 import uuid
 from collections import OrderedDict
@@ -174,6 +175,45 @@ _CLASSIFY_SYSTEM = f"""Ты — редактор-распределитель ф
 _CLASSIFY_OFFLINE = {"routes": []}
 
 
+def _validated_routes(routes: list, available: list[Persona]) -> list[dict]:
+    """Keep the strongest well-formed route for each configured channel.
+
+    LLM JSON is external input: channel identity must match a candidate exactly
+    and scores must be real JSON numbers in the advertised range. Ordered dict
+    semantics preserve the first channel position; equal scores keep the first
+    route (and its angle), while a later higher score replaces its payload.
+    """
+    available_ids = {
+        persona.id for persona in available
+        if isinstance(persona.id, str) and persona.id
+    }
+    best: dict[str, dict] = {}
+    for route in routes:
+        if not isinstance(route, dict):
+            continue
+        channel_id = route.get("channel_id")
+        score = route.get("score")
+        if (
+            not isinstance(channel_id, str)
+            or channel_id not in available_ids
+            or isinstance(score, bool)
+            or not isinstance(score, (int, float))
+        ):
+            continue
+        try:
+            score = float(score)
+        except (OverflowError, ValueError):
+            continue
+        if not math.isfinite(score) or not 0.0 <= score <= 1.0:
+            continue
+        candidate = dict(route)
+        candidate["score"] = score
+        previous = best.get(channel_id)
+        if previous is None or score > previous["score"]:
+            best[channel_id] = candidate
+    return list(best.values())
+
+
 async def classify_niche(label: str, members: list, available: list[Persona]) -> list[dict]:
     """LLM route scoring with a deterministic keyword fallback."""
     if not available:
@@ -193,10 +233,11 @@ async def classify_niche(label: str, members: list, available: list[Persona]) ->
         max_tokens=900,
         offline_fallback=_CLASSIFY_OFFLINE,
     )
-    routes = payload.get("routes")
+    routes = payload.get("routes") if isinstance(payload, dict) else None
     if response.provider == "offline" or not isinstance(routes, list) or not routes:
         return _keyword_routes(label, members, available)
-    return [r for r in routes if isinstance(r, dict) and r.get("channel_id")]
+    validated = _validated_routes(routes, available)
+    return validated or _keyword_routes(label, members, available)
 
 
 _NICHE_KEYWORDS: dict[str, set[str]] = {
@@ -482,6 +523,7 @@ async def plan_cluster(cluster_public_id: str, *, rng: random.Random | None = No
         if telegram_available
         else []
     )
+    routes = _validated_routes(routes, telegram_available)
     try:
         from tgfarm.s8_analytics import angle_performance
 
@@ -502,7 +544,7 @@ async def plan_cluster(cluster_public_id: str, *, rng: random.Random | None = No
             )
             if persona is None:
                 continue
-            score = float(route.get("score", 0.0) or 0.0)
+            score = route["score"]
             if score < 0.30:
                 continue
 
