@@ -5227,3 +5227,260 @@ tasks:
     integration_status: INTEGRATED
     next_action: 'Review the frozen diff and recheck github/main, then create one logical commit and push only to github/main; inspect remote CI before claiming rollout success.'
 
+  - id: P55-A
+    title: Audit Telegram publishing success evidence and retry seam
+    description: "Check the next Telegram Bot API delivery-evidence seam after P54-F, including its journal consumers."
+    priority: high
+    category: reliability
+    status: VERIFIED
+    owner_role: Integrations Auditor
+    owner_agent: /root/audit_telegram_delivery
+    base_sha: f99925756e5f4f2f77dbbf282e92eda5d4559160
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/tg_sync.py
+      - tests/test_telegram_bot_api_envelope.py
+    depends_on: [P54-F]
+    blocked_by: []
+    p_refs: []
+    acceptance: "Read-only audit traces the Telegram send response through durable journal/status consumers and identifies either no remaining offline-verifiable false-success/unsafe-retry seam or one concrete narrow defect with exact test evidence. No live API, DB write, code edit, or queue mutation by auditor."
+    test_commands:
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_telegram_bot_api_envelope.py"
+    retry_count: 0
+    attempt_limit: 1
+    started_at: '2026-12-22T05:27:13+03:00'
+    updated_at: '2026-12-22T05:27:13+03:00'
+    completed_at: '2026-12-22T05:34:00+03:00'
+    evidence:
+      - 'CODE_VERIFIED: a generic per-chat getChatMember transport or JSON-decoding exception is swallowed by _bot_admin_map; sync_channels can retain unobserved admin state while returning ok=True, and _channel_sync_tick can journal ok.'
+      - 'TEST_VERIFIED: baseline Telegram sync slice: 31 passed/0 failed/1.50s.'
+      - 'UNKNOWN: no live Telegram Bot API call was made.'
+    review_status: AUDIT_ACCEPTED
+    integration_status: VERIFIED
+    next_action: 'Implement a narrow fail-closed regression and verify the existing journal consumer without live Telegram.'
+
+  - id: P55-B
+    title: Audit strict-platform draft and capability boundaries
+    description: "Check Habr, VC.ru, Pikabu and Dzen draft paths for unsupported publish claims or unsafe replay behavior."
+    priority: high
+    category: reliability
+    status: VERIFIED
+    owner_role: Integrations Auditor
+    owner_agent: /root/audit_manual_platforms_next
+    base_sha: f99925756e5f4f2f77dbbf282e92eda5d4559160
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/platform_capability.py
+      - tgfarm/community_drafts.py
+      - tgfarm/dzen_web.py
+      - tgfarm/s8_analytics/dzen_web.py
+    depends_on: []
+    blocked_by: []
+    p_refs: []
+    acceptance: "Read-only audit verifies capability against actual registered consumer paths and reports either no concrete offline-verifiable safety gap or one narrow gap with consumer/test seam. No live editor/browser/provider, DB write, code edit, or queue mutation by auditor."
+    test_commands:
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_platform_capability.py tests/test_community_drafts.py tests/test_community_policy.py tests/test_dzen_publish_remote_id.py"
+    retry_count: 0
+    attempt_limit: 1
+    started_at: '2026-12-22T05:27:13+03:00'
+    updated_at: '2026-12-22T05:27:13+03:00'
+    completed_at: '2026-12-22T05:34:00+03:00'
+    evidence:
+      - 'CODE_VERIFIED: capability registry and consumers show habr=manual_upload, vc_ru=draft_only, pikabu=publish, dzen=publish; no live platform behavior was tested.'
+      - 'CODE_VERIFIED: _vc_article_url accepts https://vc.ru/editor/123-draft as article evidence; publish_vc_ru can map that editor route to published/posted if the dormant adapter path is invoked. The adapter remains absent from ADAPTERS and VC.ru remains draft_only.'
+      - 'TEST_VERIFIED: platform capability/community draft/policy/Dzen focused slice: 78 passed/0 failed/1 warning/5.42s; expanded slice: 94 passed/0 failed/1 warning/6.35s.'
+      - 'UNKNOWN: live VC.ru editor behavior and publication evidence remain unobserved.'
+    review_status: AUDIT_ACCEPTED
+    integration_status: VERIFIED
+    next_action: 'Reject editor routes as publication evidence while preserving VC.ru draft_only capability.'
+
+  - id: P55-C
+    title: Audit HTTP-200 busy retry coverage across LLM providers
+    description: "Trace structured upstream_busy envelopes from each provider wrapper through the bounded retry loop and callers."
+    priority: high
+    category: reliability
+    status: INTEGRATED
+    owner_role: Tech Lead Auditor
+    owner_agent: coordinator
+    base_sha: f99925756e5f4f2f77dbbf282e92eda5d4559160
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/llm
+      - tests/test_llm_busy_retry_contract.py
+      - tests/test_llm_busy_not_a_breaker_failure.py
+      - tests/test_llm_busy_envelope.py
+      - tests/test_opencode_zen_envelope.py
+      - tests/test_embedding_busy_envelope.py
+      - tests/test_llm_ollama_envelope.py
+      - tests/test_image_busy_envelope.py
+    depends_on: [P54-A, P54-B, P54-C, P54-D, P54-E]
+    blocked_by: []
+    p_refs: []
+    acceptance: "Read-only audit proves whether the user's HTTP-200 upstream_busy response is recognized and boundedly retried at every relevant provider/wrapper path, tracing exhaustion to caller behavior. No live provider, code edit, DB write, or queue mutation."
+    test_commands:
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_llm_busy_retry_contract.py tests/test_llm_busy_not_a_breaker_failure.py tests/test_llm_busy_envelope.py tests/test_opencode_zen_envelope.py tests/test_embedding_busy_envelope.py tests/test_llm_ollama_envelope.py tests/test_image_busy_envelope.py"
+    retry_count: 0
+    attempt_limit: 1
+    started_at: '2026-12-22T05:27:13+03:00'
+    updated_at: '2026-12-22T05:27:13+03:00'
+    completed_at: '2026-12-22T05:34:00+03:00'
+    evidence:
+      - 'CODE_VERIFIED: structured HTTP-200 upstream_busy envelopes are detected and boundedly retried across OpenAI-compatible, OpenCode, embeddings, Ollama and image request paths; the shared attempt/time/token budget bounds retries and busy responses do not trip the circuit breaker.'
+      - 'TEST_VERIFIED: seven-file busy envelope/retry suite: 48 passed/0 failed/40.40s.'
+      - 'UNKNOWN: no live LLM provider call was made.'
+    review_status: AUDIT_ACCEPTED
+    integration_status: INTEGRATED
+    next_action: 'No implementation change required for the audited upstream_busy contract; continue to the next offline-verifiable reliability seam.'
+
+  - id: P55-D
+    title: Fail closed on Telegram admin-map request errors
+    description: "A per-chat getChatMember transport or JSON failure must not become an apparently successful channel sync or an ok journal row."
+    priority: high
+    category: reliability
+    status: INTEGRATED
+    owner_role: Integrations Engineer
+    owner_agent: /root/implement_telegram_sync_fail_closed
+    base_sha: f99925756e5f4f2f77dbbf282e92eda5d4559160
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/tg_sync.py
+      - tests/test_telegram_bot_api_envelope.py
+      - tests/test_w30a_channel_sync.py
+      - tests/test_channel_sync_job.py
+    depends_on: [P55-A]
+    blocked_by: []
+    p_refs: []
+    acceptance: "With a token configured, a per-chat getChatMember transport/JSON failure is represented as bot_admin_check_failed and cannot leave sync_channels ok=True or produce a scheduler-journal ok record. Existing no-token behavior is unchanged. Do not retry Telegram reads and do not call a live API. Add and run a RED test before the minimal fail-closed implementation, then run the exact focused slice and verify the consumer seam."
+    test_commands:
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_telegram_bot_api_envelope.py tests/test_w30a_channel_sync.py tests/test_channel_sync_job.py"
+    retry_count: 0
+    attempt_limit: 1
+    started_at: '2026-12-22T05:35:28+03:00'
+    updated_at: '2026-12-22T05:44:00+03:00'
+    completed_at: '2026-12-22T05:44:00+03:00'
+    evidence:
+      - 'TEST_VERIFIED: RED: three per-chat transport/JSON/scheduler regressions failed before implementation because getChatMember failures were swallowed and scheduler status appeared successful.'
+      - 'CODE_VERIFIED: _bot_admin_map now lets per-chat transport and JSON errors reach sync_channels; existing outer handling emits bot_admin_check_failed and ok=False. No retry or no-token behavior change.'
+      - 'TEST_VERIFIED: coordinator rerun of the exact three-file slice: 35 passed/0 failed/1 pytest-asyncio warning/1.71s.'
+      - 'CODE_VERIFIED: pipeline._channel_sync_tick journals the sync failure as partial; regression asserts matched=1, bot_not_admin=0 and partial journal status.'
+      - 'UNKNOWN: live Telegram API behavior was not exercised.'
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: INTEGRATED
+    next_action: 'Accepted offline; frozen full suite completed successfully. Ready for commit/push after final diff review.'
+
+  - id: P55-E
+    title: Reject VC.ru editor URLs as publication evidence
+    description: "A VC.ru editor draft URL must never be treated as a public article URL or posted result."
+    priority: high
+    category: reliability
+    status: INTEGRATED
+    owner_role: Integrations Engineer
+    owner_agent: /root/implement_vc_url_evidence
+    base_sha: f99925756e5f4f2f77dbbf282e92eda5d4559160
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/community_drafts.py
+      - tests/test_community_drafts.py
+    depends_on: [P55-B]
+    blocked_by: []
+    p_refs: []
+    acceptance: "_vc_article_url rejects https://vc.ru/editor/<id>-<slug> and the publisher consumer returns unknown with no public URL for invalid post-submit evidence; valid canonical /<topic>/<id>-<slug> article URLs remain accepted. Preserve capability vc_ru=draft_only and do not register an adapter. Add a failing RED test before the minimal code change; no live editor/browser or provider calls."
+    test_commands:
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_community_drafts.py"
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_community_drafts.py tests/test_platform_capability.py tests/test_community_policy.py tests/test_dzen_publish_remote_id.py"
+    retry_count: 0
+    attempt_limit: 1
+    started_at: '2026-12-22T05:35:28+03:00'
+    updated_at: '2026-12-22T05:44:00+03:00'
+    completed_at: '2026-12-22T05:44:00+03:00'
+    evidence:
+      - 'TEST_VERIFIED: three targeted RED regressions failed on the prior editor-route handling.'
+      - 'CODE_VERIFIED: editor routes are rejected; persisted published state with an invalid/editor URL is downgraded to unknown/no URL and remains blocked from replay; post-submit editor URL produces unknown with no public URL.'
+      - 'CODE_VERIFIED: vc_ru remains draft_only and VcRuAdapter remains unregistered.'
+      - 'TEST_VERIFIED: helper/publisher focus: 81 passed/0 failed/1 warning/5.67s; coordinator reran same four-file platform seam: 81 passed/0 failed/1 Starlette/httpx warning/5.67s.'
+      - 'TEST_VERIFIED: strengthened cached-editor-state regression exercises the persisted unknown state on a second invocation and asserts no browser launch; combined P55 Telegram/VC.ru/Telegraph consumer seam: 220 passed/0 failed/1 pytest-asyncio warning/10.19s.'
+      - 'UNKNOWN: live VC.ru editor behavior and public URL reachability were not observed.'
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: INTEGRATED
+    next_action: 'Accepted offline; frozen full suite completed successfully. Ready for commit/push after final diff review.'
+
+  - id: P55-F
+    title: Audit Telegraph delivery evidence through journal consumers
+    description: "Verify Telegraph createPage response handling, public URL construction, claim outcomes and durable journal semantics without a live token."
+    priority: high
+    category: reliability
+    status: VERIFIED
+    owner_role: Integrations Auditor
+    owner_agent: /root/audit_telegraph_evidence
+    base_sha: f99925756e5f4f2f77dbbf282e92eda5d4559160
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/s9_growth/adapters.py
+      - tgfarm/s7_publish/__init__.py
+      - tgfarm/platform_capability.py
+      - tests/test_telegraph_adapter.py
+      - tests/test_crosspost_claim_gate_journal.py
+      - tests/test_distribution_journal_status_semantics.py
+    depends_on: [P54-AA]
+    blocked_by: []
+    p_refs: []
+    acceptance: "Read-only audit traces the registered Telegraph adapter's response envelope and public URL validation through publish claims and durable journal/status consumers; reports either no concrete offline-verifiable false-success/unsafe-retry seam or one narrow gap with exact existing tests. No code, queue or docs edits, no live provider/editor, DB write, process restart, or publication."
+    test_commands:
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_telegraph_adapter.py tests/test_crosspost_claim_gate_journal.py tests/test_distribution_journal_status_semantics.py"
+    retry_count: 0
+    attempt_limit: 1
+    started_at: '2026-12-22T05:37:00+03:00'
+    updated_at: '2026-12-22T05:37:00+03:00'
+    completed_at: '2026-12-22T05:41:00+03:00'
+    evidence:
+      - 'CODE_VERIFIED: registered Telegraph adapter string-coerces page.path/page.url, checks only a safe-character path and URL startswith prefix, and does not bind the public URL path to the returned page.path; mismatched or truthy non-string page identity can become posted.'
+      - 'CODE_VERIFIED: crosspost_post claims before outbound delivery and journals adapter result; the false success reaches durable posted state and suppresses retry.'
+      - 'TEST_VERIFIED: Telegraph adapter plus claim/journal/status focused slice: 92 passed/0 failed/1 warning/3.14s.'
+      - 'UNKNOWN: live Telegraph API envelope and public URL reachability remain unobserved.'
+    review_status: AUDIT_ACCEPTED
+    integration_status: VERIFIED
+    next_action: 'Require a real string page path and a canonical Telegraph URL whose path exactly matches before reporting posted.'
+
+  - id: P55-G
+    title: Bind Telegraph public URL to returned page path
+    description: "Telegraph must not turn a malformed or mismatched createPage identity envelope into posted delivery evidence."
+    priority: high
+    category: reliability
+    status: INTEGRATED
+    owner_role: Integrations Engineer
+    owner_agent: /root/implement_telegraph_evidence
+    base_sha: f99925756e5f4f2f77dbbf282e92eda5d4559160
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/s9_growth/adapters.py
+      - tests/test_telegraph_adapter.py
+    depends_on: [P55-F]
+    blocked_by: []
+    p_refs: []
+    acceptance: "Telegraph returns posted only when page.path and page.url are strings, the path is a safe non-empty path token, and a canonical HTTPS telegra.ph URL contains exactly that path with no conflicting host, userinfo, port, query, or fragment. Mismatched/malformed evidence returns unknown with no public URL and may retain only a safe unambiguous page path for reconciliation. Existing valid response remains accepted, and capability/claim/journal semantics stay unchanged. Add/run RED tests first, then minimal implementation and exact adapter plus claim/journal/status seam. No live API."
+    test_commands:
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_telegraph_adapter.py"
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_telegraph_adapter.py tests/test_crosspost_claim_gate_journal.py tests/test_distribution_journal_status_semantics.py"
+    retry_count: 0
+    attempt_limit: 1
+    started_at: '2026-12-22T05:41:00+03:00'
+    updated_at: '2026-12-22T06:03:00+03:00'
+    completed_at: '2026-12-22T06:03:00+03:00'
+    evidence:
+      - 'TEST_VERIFIED: RED: five initial malformed or mismatched page cases failed before implementation; each targeted the false-posted behavior.'
+      - 'CODE_VERIFIED: posted now requires a dict page object, string path matching the safe token grammar, and exact canonical https://telegra.ph/{path}; malformed, conflicting, query/fragment, userinfo, port, extra-path and unsafe-path evidence is unknown without a public URL.'
+      - 'TEST_VERIFIED: adapter plus claim/journal/status independent review: 97 passed/0 failed/1 warning/3.58s; independent reviewer found no blocker.'
+      - 'TEST_VERIFIED: coordinator combined Telegram/VC.ru/Telegraph consumer seam: 220 passed/0 failed/1 pytest-asyncio warning/10.19s, including the valid Telegraph fixture and malformed evidence matrix.'
+      - 'CODE_VERIFIED: safe returned path is retained only as reconciliation remote_id; unknown remains non-retryable and durable claim/journal semantics are unchanged.'
+      - 'UNKNOWN: live Telegraph API envelope and public URL reachability remain unobserved.'
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: INTEGRATED
+    next_action: 'Accepted offline; freeze this wave for final preflight and one full regression.'
+

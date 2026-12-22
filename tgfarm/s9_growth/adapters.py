@@ -2426,21 +2426,31 @@ class TelegraphAdapter:
                 error=f"Telegraph rejected createPage ({error}).",
                 retry_after_seconds=60 if retryable else None,
             )
-        page = data.get("result") or {}
-        path = str(page.get("path") or "").strip()
-        url = str(page.get("url") or "").strip()
-        if not path or not re.fullmatch(r"[A-Za-z0-9_-]+", path):
+        page = data.get("result")
+        if not isinstance(page, dict):
+            return CrosspostResult(
+                platform=self.platform,
+                status="unknown",
+                error="Telegraph accepted createPage but did not return a valid page object.",
+            )
+        path = page.get("path")
+        if (
+            not isinstance(path, str)
+            or not path
+            or path != path.strip()
+            or not re.fullmatch(r"[A-Za-z0-9_-]+", path)
+        ):
             return CrosspostResult(
                 platform=self.platform,
                 status="unknown",
                 error="Telegraph accepted createPage but did not return a valid page path.",
             )
-        if not url:
-            url = f"https://telegra.ph/{path}"
-        if not url.startswith("https://telegra.ph/"):
+        url = page.get("url")
+        if not isinstance(url, str) or not url or url != f"https://telegra.ph/{path}":
             return CrosspostResult(
                 platform=self.platform,
                 status="unknown",
+                remote_id=path,
                 error="Telegraph returned an unexpected page URL; reconcile before retrying.",
             )
         return CrosspostResult(platform=self.platform, status="posted", remote_id=path, url=url)

@@ -16,6 +16,7 @@ publishes anything: `sync_channels` reads Telegram and writes our own rows.
 from __future__ import annotations
 
 import inspect
+import sys
 import uuid
 from types import SimpleNamespace
 
@@ -459,6 +460,60 @@ async def test_a_broken_sync_is_reported_and_never_breaks_the_scheduler(monkeypa
         assert "RuntimeError" in report["error"]
         assert "SUPERSECRETNOTFORLOGS" not in repr(report), "секрет не попадает в отчёт"
         assert "SUPERSECRETNOTFORLOGS" not in repr(_runs()[-1].meta)
+    finally:
+        _cleanup(channel_id)
+
+
+@pytest.mark.asyncio
+async def test_per_chat_bot_api_failure_is_journaled_partial(monkeypatch, tmp_path):
+    channel_id = f"chsync-{_uid()}"
+    _mode(monkeypatch)
+    _authorized(monkeypatch)
+    _fake_config(monkeypatch, [_persona(channel_id, username="farmadminerror")])
+    _spy_list_chats(
+        monkeypatch,
+        [_chat(chat_id=123, username="farmadminerror", title="Admin error")],
+    )
+    monkeypatch.setattr(
+        tg_sync, "_state_path", lambda: tmp_path / "telegram_sync_state.json"
+    )
+    _seed_channel(channel_id)
+
+    from tgfarm.core import settings as settings_module
+
+    monkeypatch.setattr(
+        settings_module,
+        "get_settings",
+        lambda: SimpleNamespace(telegram_bot_token="test-token", channel_ids=[-100123]),
+    )
+    monkeypatch.setattr(tg_sync, "_bot_id_cache", 42)
+
+    class FailingBotApiClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def get(self, *args, **kwargs):
+            raise OSError("test transport failure")
+
+    monkeypatch.setitem(
+        sys.modules,
+        "httpx",
+        SimpleNamespace(AsyncClient=lambda **kwargs: FailingBotApiClient()),
+    )
+
+    try:
+        report = await pipeline._channel_sync_tick()
+
+        assert report["ok"] is False
+        assert report["errors"] == 1
+        assert report["error"].startswith("bot_admin_check_failed:")
+        row = _runs()[-1]
+        assert row.status == "partial"
+        assert row.meta["matched"] == 1
+        assert row.meta["bot_not_admin"] == 0
     finally:
         _cleanup(channel_id)
 

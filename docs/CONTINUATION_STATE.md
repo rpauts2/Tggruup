@@ -688,3 +688,13 @@ process restart, production write, CI or push was performed.
   publication, production database write, or process restart occurred.
 - Next: final diff review, verify remote head again, commit one logical wave,
   push only to `github/main`, and inspect remote CI.
+
+## Checkpoint - 2026-12-22 P55-D/E/G accepted offline
+
+- P55-D Telegram admin-map sync now fails closed on per-chat Bot API transport and JSON errors. Existing outer handling reports bot_admin_check_failed, ok=False, and a partial scheduler journal row; missing-token behavior remains no-HTTP. Independent focused review: 35 passed, 0 failed, 1.55s.
+- P55-E VC.ru rejects /editor/... as a published article URL. Invalid stored published evidence becomes durable unknown with no public URL; a second invocation is regression-tested to avoid browser launch/replay. VC.ru remains draft_only, with no registered publish adapter.
+- P55-G Telegraph requires a dictionary page response, safe string path, and an exact canonical https://telegra.ph/{path} URL before reporting posted. Malformed/mismatched evidence returns unknown; a safe page path may remain only as reconciliation identity. Two independent reviews accepted the adapter plus claim/journal/status seam (97 passed, 0 failed).
+- Coordinator combined Telegram/VC.ru/Telegraph consumer seam: 220 passed, 0 failed, 1 warning, 10.19s. Queue validation: 130 tasks, 0 problems; queue tests 43 passed. Compileall, JS syntax, secret scan, and diff-check exited 0. Secret scan reported two key-shaped values only in ignored local .env; no tracked secret finding.
+- Frozen full suite after product edits stopped: 5530 passed, 0 failed, 33 skipped, 4 xfailed, 2 warnings in 770.84s, native exit code 0. The warnings are existing Starlette/httpx request-cookie deprecations.
+- No live provider request, publication, production DB write, or process restart occurred. Telegram/VC.ru/Telegraph live behavior and public URL reachability remain UNKNOWN.
+- Next: final full-diff review and fresh github/main head check; commit one logical wave, push only to github/main, then inspect remote CI.

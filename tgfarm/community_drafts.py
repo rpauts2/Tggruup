@@ -1324,6 +1324,8 @@ def _vc_article_url(url: str) -> str | None:
     if parsed.scheme != "https" or parsed.hostname not in {"vc.ru", "www.vc.ru"}:
         return None
     parts = [part for part in parsed.path.split("/") if part]
+    if not parts or parts[0].casefold() == "editor":
+        return None
     if len(parts) >= 2 and re.fullmatch(r"\d+-[^/]+", parts[1]):
         return str(url)
     return None
@@ -1385,8 +1387,24 @@ async def publish_vc_ru(
     if previous and previous.get("fingerprint") == fingerprint:
         status = str(previous.get("status") or "")
         if status == "published":
+            previous_url = _vc_article_url(str(previous.get("url") or ""))
+            if previous_url is None:
+                _write_state_entry(key, {
+                    "platform": "vc_ru", "post_public_id": post_public_id,
+                    "fingerprint": fingerprint, "status": "unknown",
+                    "created_at": datetime.now(UTC).isoformat(),
+                    "target_url": target_url, "target_name": target_name, "url": None,
+                })
+                return {
+                    "ok": False, "status": "unknown", "url": None,
+                    "target_name": target_name,
+                    "detail": (
+                        "В сохранённом результате vc.ru нет подтверждённого URL статьи; "
+                        "повтор заблокирован до сверки."
+                    ),
+                }
             return {
-                "ok": True, "status": "published", "url": previous.get("url"),
+                "ok": True, "status": "published", "url": previous_url,
                 "target_name": target_name, "detail": "Статья уже опубликована на vc.ru.",
             }
         if status in {"submitting", "unknown"}:

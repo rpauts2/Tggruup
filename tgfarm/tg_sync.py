@@ -390,7 +390,6 @@ async def _bot_admin_map() -> dict[int, bool]:
     """
     import httpx
 
-    from tgfarm.core.errors import ProviderRateLimited, ProviderUnavailable
     from tgfarm.core.settings import get_settings
 
     settings = get_settings()
@@ -402,22 +401,17 @@ async def _bot_admin_map() -> dict[int, bool]:
     async with httpx.AsyncClient(timeout=20.0) as client:
         me = await _bot_id(token)
         for chat_id in settings.channel_ids:
-            try:
-                resp = await client.get(
-                    f"https://api.telegram.org/bot{token}/getChatMember",
-                    params={"chat_id": chat_id, "user_id": me},
-                )
-                data = resp.json()
-                _require_bot_api_ok("getChatMember", data)
-                result = data.get("result")
-                if not isinstance(result, dict) or not isinstance(result.get("status"), str):
-                    raise _telegram_bot_api_unavailable("getChatMember returned no member status")
-                status = result["status"]
-                ids[entity_id(chat_id)] = status in ("administrator", "creator")
-            except (ProviderRateLimited, ProviderUnavailable):
-                raise
-            except Exception as exc:  # noqa: BLE001 - a missing permission is a report
-                log.info("getChatMember failed for %s: %s", chat_id, exc)
+            resp = await client.get(
+                f"https://api.telegram.org/bot{token}/getChatMember",
+                params={"chat_id": chat_id, "user_id": me},
+            )
+            data = resp.json()
+            _require_bot_api_ok("getChatMember", data)
+            result = data.get("result")
+            if not isinstance(result, dict) or not isinstance(result.get("status"), str):
+                raise _telegram_bot_api_unavailable("getChatMember returned no member status")
+            status = result["status"]
+            ids[entity_id(chat_id)] = status in ("administrator", "creator")
     return ids
 
 

@@ -157,7 +157,14 @@ def test_pikabu_changed_material_cannot_duplicate_an_existing_scheduled_item(mon
     import asyncio
     from types import SimpleNamespace
 
+    from tgfarm import browser_auth
     from tgfarm import community_targets
+
+    # Load browser_auth before this test temporarily overrides the settings
+    # accessor for the publisher. Otherwise the lazy import can cache the fake
+    # SimpleNamespace accessor for later tests in this process.
+    browser_auth.get_settings()
+
     public_id = "pikabu_revision_123"
     async def selected_target(*_args, **_kwargs):
         return {
@@ -384,3 +391,186 @@ def test_vc_ru_adapter_maps_unknown_outcome_without_retry(monkeypatch):
     )
     result = asyncio.run(adapters.VcRuAdapter().publish(payload))
     assert result.status == "unknown"
+
+
+def test_vc_article_url_rejects_editor_route_and_accepts_public_article():
+    assert community_drafts._vc_article_url("https://vc.ru/editor/123-draft") is None
+    assert community_drafts._vc_article_url("https://vc.ru/technology/123-story") == (
+        "https://vc.ru/technology/123-story"
+    )
+
+
+def test_vc_ru_does_not_reuse_editor_url_as_published_state_or_replay(monkeypatch):
+    import asyncio
+
+    from tgfarm import browser_auth
+    from tgfarm import community_targets
+
+    title = "Заголовок статьи"
+    body = "Текст статьи о технологиях и бизнесе."
+
+    async def plan(*_args, **_kwargs):
+        return _vc_plan()
+
+    monkeypatch.setattr(community_targets, "recommend_community_target", plan)
+    state = {"vc_ru:vc_post_1": {
+            "status": "published",
+            "fingerprint": community_drafts._fingerprint("vc_ru", title, body, []),
+            "url": "https://vc.ru/editor/123-draft",
+        }}
+    monkeypatch.setattr(community_drafts, "_read_state", lambda: state.copy())
+    writes = []
+
+    def write_state(key, value):
+        state[key] = value.copy()
+        writes.append(value.copy())
+
+    monkeypatch.setattr(
+        community_drafts, "_write_state_entry", write_state,
+    )
+
+    launches = []
+
+    async def fail_if_browser_launches(*_args, **_kwargs):
+        launches.append(True)
+        raise AssertionError("ambiguous VC.ru publication must not be replayed")
+
+    monkeypatch.setattr(browser_auth, "_launch_context", fail_if_browser_launches)
+
+    result = asyncio.run(community_drafts.publish_vc_ru("vc_post_1", title=title, body=body))
+    replay = asyncio.run(community_drafts.publish_vc_ru("vc_post_1", title=title, body=body))
+
+    assert result["ok"] is False
+    assert result["status"] == "unknown"
+    assert result["url"] is None
+    assert writes[-1]["status"] == "unknown"
+    assert writes[-1]["url"] is None
+    assert replay["ok"] is False
+    assert replay["status"] == "unknown"
+    assert replay["url"] is None
+    assert state["vc_ru:vc_post_1"]["status"] == "unknown"
+    assert len(writes) == 1
+    assert launches == []
+
+
+def test_vc_ru_editor_url_after_submit_is_unknown_without_public_url(monkeypatch):
+    import asyncio
+    import re
+    import sys
+    import types
+
+    from tgfarm import community_targets
+
+    class FakeLocator:
+        def __init__(self, page, selector=""):
+            self.page = page
+            self.selector = selector
+            self.last = self
+
+        async def count(self):
+            if self.selector == "publish":
+                return 1
+            return 0
+
+        async def is_visible(self):
+            return True
+
+        async def click(self, **_kwargs):
+            self.page.url = "https://vc.ru/editor/123-draft"
+
+        async def inner_text(self):
+            return ""
+
+        async def all_inner_texts(self):
+            return []
+
+    class FakePage:
+        def __init__(self):
+            self.url = ""
+
+        def is_closed(self):
+            return False
+
+        async def goto(self, url, **_kwargs):
+            self.url = url
+
+        def locator(self, selector):
+            return FakeLocator(self, selector)
+
+        def get_by_role(self, role, *, name):
+            assert role == "button"
+            if isinstance(name, re.Pattern) and name.pattern == "^опубликовать$":
+                return FakeLocator(self, "publish")
+            return FakeLocator(self, "confirm")
+
+        async def wait_for_timeout(self, _milliseconds):
+            return None
+
+    class FakeContext:
+        def __init__(self, page):
+            self.pages = [page]
+
+        async def close(self):
+            return None
+
+    class FakePlaywright:
+        async def __aenter__(self):
+            return object()
+
+        async def __aexit__(self, *_args):
+            return None
+
+    page = FakePage()
+    context = FakeContext(page)
+    package = types.ModuleType("playwright")
+    package.__path__ = []
+    api = types.ModuleType("playwright.async_api")
+    api.async_playwright = FakePlaywright
+    package.async_api = api
+    monkeypatch.setitem(sys.modules, "playwright", package)
+    monkeypatch.setitem(sys.modules, "playwright.async_api", api)
+
+    async def plan(*_args, **_kwargs):
+        return _vc_plan()
+
+    async def launch_context(*_args, **_kwargs):
+        return context
+
+    async def click_editor_entry(current_page, _platform):
+        current_page.url = "https://vc.ru/editor/123-draft"
+
+    async def fill_editor_fields(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(community_targets, "recommend_community_target", plan)
+    monkeypatch.setattr(
+        community_targets,
+        "check_destination_rules_proof",
+        lambda *_args, **_kwargs: {"publishable": True, "proof": {"verified": True}},
+    )
+    monkeypatch.setattr("tgfarm.browser_auth._launch_context", launch_context)
+    monkeypatch.setattr(
+        "tgfarm.browser_auth.browser_session_status",
+        lambda _platform: {"verified": True, "profile_saved": True},
+    )
+    monkeypatch.setattr(community_drafts, "_click_editor_entry", click_editor_entry)
+    monkeypatch.setattr(community_drafts, "_fill_editor_fields", fill_editor_fields)
+    monkeypatch.setattr(community_drafts, "_read_state", lambda: {})
+    monkeypatch.setattr(community_drafts, "_load_post", lambda _post_id: {"media": []})
+    monkeypatch.setattr(community_drafts, "_image_candidates", lambda *_args: [])
+    writes = []
+    monkeypatch.setattr(
+        community_drafts,
+        "_write_state_entry",
+        lambda _key, value: writes.append(value.copy()),
+    )
+
+    result = asyncio.run(community_drafts.publish_vc_ru(
+        "vc_post_1", title="Заголовок статьи", body="Текст статьи о технологиях и бизнесе.",
+    ))
+
+    assert result["ok"] is False
+    assert result["status"] == "unknown"
+    assert result["url"] is None
+    assert writes[-1]["status"] == "unknown"
+    assert "url" not in writes[-1]

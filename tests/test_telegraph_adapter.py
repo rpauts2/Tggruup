@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from types import SimpleNamespace
 
 import httpx
@@ -80,6 +81,58 @@ async def test_telegraph_adapter_creates_native_article_with_form_content(monkey
     assert nodes[1]["tag"] == "p"
     assert nodes[2]["tag"] == "ul"
     assert nodes[3]["children"][1]["tag"] == "a"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "page",
+    [
+        {"path": "Article-A", "url": "https://telegra.ph/Article-B"},
+        {"path": 123, "url": "https://telegra.ph/123"},
+        {"path": True, "url": "https://telegra.ph/True"},
+        {"path": "Article-A", "url": None},
+        {"path": "Article-A", "url": "https://telegra.ph/Article-A?draft=1"},
+        {"path": "Article-A", "url": "https://telegra.ph/Article-A#section"},
+        {"path": "Article-A", "url": "https://alice@telegra.ph/Article-A"},
+        {"path": "Article-A", "url": "https://telegra.ph:443/Article-A"},
+        {"path": "Article-A", "url": "https://telegra.ph/Article-A/Other"},
+        {"path": " Article-A", "url": "https://telegra.ph/Article-A"},
+        {"path": "Article/A", "url": "https://telegra.ph/Article/A"},
+        [],
+    ],
+    ids=(
+        "mismatched-url", "integer-path", "boolean-path", "missing-url", "query-url",
+        "fragment-url", "userinfo-url", "port-url", "extra-path-url",
+        "whitespace-path", "slash-path", "non-object-page",
+    ),
+)
+async def test_telegraph_adapter_rejects_unbound_or_malformed_page_evidence(monkeypatch, page):
+    from tgfarm.s9_growth import adapters
+
+    class ResponseClient(FakeTelegraphClient):
+        async def post(self, url, **kwargs):
+            self.calls.append((url, kwargs, self.kwargs))
+            return FakeResponse({"ok": True, "result": page})
+
+    monkeypatch.setattr(adapters, "get_settings", lambda: SimpleNamespace(
+        telegraph_access_token="telegraph-token-secret",
+    ))
+    monkeypatch.setattr(httpx, "AsyncClient", ResponseClient)
+
+    result = await adapters.ADAPTERS["telegraph"].publish(CrosspostPayload(
+        platform="telegraph", title="Test", text="Text"
+    ))
+
+    assert result.status == "unknown"
+    assert result.url is None
+    safe_path = page.get("path") if isinstance(page, dict) else None
+    assert result.remote_id == (
+        safe_path
+        if isinstance(safe_path, str)
+        and safe_path == safe_path.strip()
+        and re.fullmatch(r"[A-Za-z0-9_-]+", safe_path)
+        else None
+    )
 
 
 @pytest.mark.asyncio

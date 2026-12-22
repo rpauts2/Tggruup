@@ -20,6 +20,11 @@ class _Response:
         return self._payload
 
 
+class _InvalidJsonResponse:
+    def json(self):
+        raise ValueError("invalid JSON")
+
+
 class _Client:
     def __init__(self, responses):
         self.responses = list(responses)
@@ -31,7 +36,12 @@ class _Client:
         return False
 
     async def get(self, *args, **kwargs):
-        return _Response(self.responses.pop(0))
+        response = self.responses.pop(0)
+        if isinstance(response, BaseException):
+            raise response
+        if callable(getattr(response, "json", None)):
+            return response
+        return _Response(response)
 
 
 def _httpx(monkeypatch, responses):
@@ -137,3 +147,44 @@ def test_non_rate_limited_getchatmember_error_is_unavailable(monkeypatch):
     with pytest.raises(ProviderUnavailable, match="getChatMember"):
         import asyncio
         asyncio.run(tg_sync._bot_admin_map())
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [
+        (OSError("connection reset"), OSError),
+        (_InvalidJsonResponse(), ValueError),
+    ],
+    ids=("transport", "json-decode"),
+)
+def test_per_chat_getchatmember_transport_and_json_failures_propagate(
+    monkeypatch, failure, expected
+):
+    tg_sync._bot_id_cache = 42
+    _settings(monkeypatch)
+    _httpx(monkeypatch, [failure])
+
+    with pytest.raises(expected):
+        import asyncio
+
+        asyncio.run(tg_sync._bot_admin_map())
+
+
+def test_bot_admin_map_without_token_still_skips_http(monkeypatch):
+    import sys
+    import asyncio
+
+    def fail_if_http_client_is_created(**kwargs):
+        raise AssertionError("HTTP client must not be created without a token")
+
+    monkeypatch.setattr(
+        "tgfarm.core.settings.get_settings",
+        lambda: SimpleNamespace(telegram_bot_token="", channel_ids=[-100123]),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "httpx",
+        SimpleNamespace(AsyncClient=fail_if_http_client_is_created),
+    )
+
+    assert asyncio.run(tg_sync._bot_admin_map()) == {}
