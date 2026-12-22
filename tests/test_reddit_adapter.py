@@ -228,6 +228,260 @@ def test_reddit_adapter_requires_canonical_permalink_and_submission_identity(mon
     assert result.url is None
 
 
+@pytest.mark.parametrize(
+    "submitted_data",
+    [
+        {
+            "id": True,
+            "name": "t3_true",
+            "permalink": "/r/learnpython/comments/true/post/",
+        },
+        {
+            "id": "a" * 129,
+            "name": f"t3_{'a' * 129}",
+            "permalink": f"/r/learnpython/comments/{'a' * 129}/post/",
+        },
+        {
+            "id": 0,
+            "name": "t3_abc123",
+            "permalink": "/r/learnpython/comments/abc123/post/",
+        },
+        {
+            "id": False,
+            "name": "t3_abc123",
+            "permalink": "/r/learnpython/comments/abc123/post/",
+        },
+        {
+            "id": " abc123 ",
+            "name": "t3_abc123",
+            "permalink": "/r/learnpython/comments/abc123/post/",
+        },
+        {
+            "id": "abc123",
+            "name": " t3_abc123 ",
+            "permalink": "/r/learnpython/comments/abc123/post/",
+        },
+    ],
+)
+def test_reddit_adapter_rejects_malformed_submission_identity_fields(
+    monkeypatch, submitted_data
+):
+    monkeypatch.setattr(adapters, "get_settings", _reddit_settings)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url == "https://www.reddit.com/api/v1/access_token":
+            return _token_response(request)
+        return httpx.Response(
+            200,
+            json={
+                "json": {
+                    "errors": [],
+                    "data": {
+                        "things": [{"kind": "t3", "data": submitted_data}]
+                    },
+                }
+            },
+            request=request,
+        )
+
+    _mock_httpx(monkeypatch, handler)
+    result = asyncio.run(
+        adapters.RedditAdapter().publish(
+            CrosspostPayload(platform="reddit", title="A title", text="A body")
+        )
+    )
+
+    assert result.status == "unknown"
+    assert result.url is None
+    assert result.remote_id is None
+
+
+def test_reddit_adapter_rejects_conflicting_top_level_and_nested_ids(monkeypatch):
+    monkeypatch.setattr(adapters, "get_settings", _reddit_settings)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url == "https://www.reddit.com/api/v1/access_token":
+            return _token_response(request)
+        return httpx.Response(
+            200,
+            json={
+                "json": {
+                    "errors": [],
+                    "data": {
+                        "id": "different123",
+                        "things": [
+                            {
+                                "kind": "t3",
+                                "data": {
+                                    "id": "abc123",
+                                    "name": "t3_abc123",
+                                    "permalink": "/r/learnpython/comments/abc123/post/",
+                                },
+                            }
+                        ],
+                    },
+                }
+            },
+            request=request,
+        )
+
+    _mock_httpx(monkeypatch, handler)
+    result = asyncio.run(
+        adapters.RedditAdapter().publish(
+            CrosspostPayload(platform="reddit", title="A title", text="A body")
+        )
+    )
+
+    assert result.status == "unknown"
+    assert result.url is None
+    assert result.remote_id is None
+
+
+@pytest.mark.parametrize("permalink", [
+    " /r/learnpython/comments/abc123/post/",
+    "/r/learnpython/comments/abc123/post/ ",
+    "/r/learnpython/comments/abc123/post/\n",
+])
+def test_reddit_adapter_rejects_whitespace_padded_permalink(monkeypatch, permalink):
+    monkeypatch.setattr(adapters, "get_settings", _reddit_settings)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url == "https://www.reddit.com/api/v1/access_token":
+            return _token_response(request)
+        return httpx.Response(
+            200,
+            json={
+                "json": {
+                    "errors": [],
+                    "data": {
+                        "things": [{
+                            "kind": "t3",
+                            "data": {
+                                "id": "abc123",
+                                "permalink": permalink,
+                            },
+                        }]
+                    },
+                }
+            },
+            request=request,
+        )
+
+    _mock_httpx(monkeypatch, handler)
+    result = asyncio.run(
+        adapters.RedditAdapter().publish(
+            CrosspostPayload(platform="reddit", title="A title", text="A body")
+        )
+    )
+
+    assert result.status == "unknown"
+    assert result.url is None
+    assert result.remote_id == "abc123"
+
+
+def test_reddit_adapter_rejects_conflicting_permalink_evidence(monkeypatch):
+    monkeypatch.setattr(adapters, "get_settings", _reddit_settings)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url == "https://www.reddit.com/api/v1/access_token":
+            return _token_response(request)
+        return httpx.Response(
+            200,
+            json={
+                "json": {
+                    "errors": [],
+                    "data": {
+                        "url": "https://www.reddit.com/r/learnpython/comments/other123/post/",
+                        "things": [{
+                            "kind": "t3",
+                            "data": {
+                                "id": "abc123",
+                                "permalink": "/r/learnpython/comments/abc123/post/",
+                            },
+                        }],
+                    },
+                }
+            },
+            request=request,
+        )
+
+    _mock_httpx(monkeypatch, handler)
+    result = asyncio.run(
+        adapters.RedditAdapter().publish(
+            CrosspostPayload(platform="reddit", title="A title", text="A body")
+        )
+    )
+
+    assert result.status == "unknown"
+    assert result.url is None
+    assert result.remote_id == "abc123"
+
+
+@pytest.mark.parametrize(
+    "things",
+    [
+        None,
+        [],
+        [None],
+        [{}],
+        [{"kind": "t3"}],
+        [{"kind": "t3", "data": []}],
+        [
+            {
+                "kind": "t1",
+                "data": {
+                    "id": "abc123",
+                    "permalink": "/r/learnpython/comments/abc123/post/",
+                },
+            }
+        ],
+        [
+            {
+                "kind": "t3",
+                "data": {
+                    "id": "abc123",
+                    "permalink": "/r/learnpython/comments/abc123/post/",
+                },
+            },
+            {
+                "kind": "t3",
+                "data": {
+                    "id": "different123",
+                    "permalink": "/r/learnpython/comments/different123/other/",
+                },
+            },
+        ],
+    ],
+)
+def test_reddit_adapter_rejects_ambiguous_submission_things(monkeypatch, things):
+    monkeypatch.setattr(adapters, "get_settings", _reddit_settings)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url == "https://www.reddit.com/api/v1/access_token":
+            return _token_response(request)
+        return httpx.Response(
+            200,
+            json={
+                "json": {
+                    "errors": [],
+                    "data": {"things": things},
+                }
+            },
+            request=request,
+        )
+
+    _mock_httpx(monkeypatch, handler)
+    result = asyncio.run(
+        adapters.RedditAdapter().publish(
+            CrosspostPayload(platform="reddit", title="A title", text="A body")
+        )
+    )
+
+    assert result.status == "unknown"
+    assert result.url is None
+    assert result.remote_id is None
+
+
 def test_reddit_adapter_treats_subreddit_rejection_as_permanent(monkeypatch):
     monkeypatch.setattr(adapters, "get_settings", _reddit_settings)
 

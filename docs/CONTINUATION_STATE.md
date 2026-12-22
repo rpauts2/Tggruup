@@ -620,3 +620,71 @@ process restart, production write, CI or push was performed.
 - Next: run final preflight, review the complete diff, commit this logical wave,
   push only to remote `github`, then observe remote CI without claiming success
   until it is actually reported.
+
+## Checkpoint 2026-12-22 - P54-X/Y evidence complete; coordinator review pending
+
+- P54-X Medium and P54-Y Mastodon implementation/test changes are present in
+  the working tree. P54-Y now reports `posted` only with a safe status ID and
+  canonical same-instance HTTPS permalink; invalid evidence remains `unknown`
+  for reconciliation. Existing P54-X changes were preserved.
+- P54-Y RED: 28 failed/4 passed; focused GREEN: 34 passed/0 failed/1.63s.
+  Coordinator seam rerun: 119 passed/0 failed/5.24s. Compileall and diff-check
+  exited 0; queue validation: 121 tasks/0 problems. The existing
+  pytest-asyncio fixture-loop deprecation warning remains.
+- P54-Y is queued for coordinator review; the frozen full suite must wait until
+  all current-wave product edits stop. Live provider behavior, public URL
+  reachability, production DB/publication, and remote CI remain `UNKNOWN`. No
+  live call, publication, production write, process restart, commit, or push was
+  performed.
+- Next: coordinator independently review the X/Y diff and verified seams, then
+  freeze the wave, run one full regression, commit and push only to `github`.
+
+## Checkpoint 2026-12-22 - P54-Y accepted; P54-Z Medium correction active
+
+- P54-Y Mastodon passed coordinator review after a fresh focused run: **34
+  passed, 0 failed, 1.71s**. Existing journal/status seam: **119 passed**. It is
+  accepted offline; live Mastodon behavior and URL reachability remain `UNKNOWN`.
+- P54-Z is accepted offline. Medium RED was **6 failed, 18 deselected, 3.32s**;
+  GREEN was **24 passed, 0 failed, 1.05s**, and the claim/journal/status seam
+  was **109 passed, 0 failed, 3.23s**. Independent review confirmed the six
+  malformed URL forms are rejected. Encoded slug semantics remain `UNKNOWN`.
+- P54-AA is active for Reddit identity evidence. Audit found bool and unbounded
+  IDs, malformed-present falsey `id` fallback, and whitespace normalization.
+  RED is **7 failed, 17 deselected, 1.25s**, including conflicting top-level
+  and nested IDs. Keep the shared adapter ownership exclusive until accepted.
+- No publication, production DB writes, process restarts, commit or push occurred.
+- Next: complete P54-AA RED to GREEN and its consumer seam, then freeze for the
+  single full regression.
+
+## Checkpoint 2026-12-22 - P54-AA Reddit evidence accepted offline
+
+- Reddit now rejects malformed or contradictory IDs, malformed-present identity
+  fallback, raw whitespace/control characters in permalink evidence, conflicting
+  nested/top-level URLs, and ambiguous `things` envelopes. A present `things`
+  field must contain exactly one `t3` result with dictionary data. A safe ID is
+  retained for reconciliation only when identity evidence itself is unambiguous.
+- RED evidence: **8 failed, 2 passed, 18 deselected** for identity/permalink
+  gaps; **2 failed, 28 deselected** for wrong-kind and multiple-result envelopes.
+- Final focused evidence: Reddit adapter **36 passed, 0 failed, 1.14s**; Reddit
+  plus flair and claim/journal/status seam **133 passed, 0 failed, 3.25s**.
+  `compileall`, `git diff --check`, and queue validation passed; queue is
+  **123 tasks, 0 problems**. Independent review accepted P54-AA offline.
+- Live Reddit response shape and provider behavior remain `UNKNOWN`; no live
+  call, publication, production DB write, or process restart was performed.
+- Next: freeze edits, run final preflight and one full regression, review the
+  complete diff and remote head, then commit and push only to `github/main`.
+
+## Frozen regression and delivery - 2026-12-22
+
+- The final complete test suite finished with **5511 passed, 0 failed, 33
+  skipped, 4 xfailed, 2 warnings in 567.52s**; native exit code was `0`. The
+  warnings are the existing Starlette/httpx deprecations.
+- Final preflight before the suite: Python `compileall`, `node --check`, queue
+  validation (**123 tasks, 0 problems**), `git diff --check`, and secret scan
+  exited successfully. Secret scan reported only two key-shaped literals in
+  ignored local `.env` lines; no repository secret finding.
+- At the pre-commit remote check, `github/main` matched base HEAD
+  `7d45a752cef082f1dd95a2e58622878dcebde396`. No live provider call, real
+  publication, production database write, or process restart occurred.
+- Next: final diff review, verify remote head again, commit one logical wave,
+  push only to `github/main`, and inspect remote CI.

@@ -135,3 +135,113 @@ async def test_medium_does_not_silently_truncate_long_titles(monkeypatch):
 
     assert result.status == "permanent"
     assert FakeMediumClient.calls == []
+
+
+async def _publish_medium_response(monkeypatch, article):
+    from tgfarm.s9_growth import adapters
+
+    FakeMediumClient.calls = []
+    FakeMediumClient.responses = [
+        FakeResponse({"data": {"id": "author123", "username": "writer"}}),
+        FakeResponse(article),
+    ]
+    monkeypatch.setattr(adapters, "get_settings", lambda: SimpleNamespace(medium_access_token="legacy-token"))
+    monkeypatch.setattr("httpx.AsyncClient", FakeMediumClient)
+    return await adapters.MediumAdapter().publish(_payload())
+
+
+@pytest.mark.asyncio
+async def test_medium_requires_canonical_url_even_with_safe_article_id(monkeypatch):
+    result = await _publish_medium_response(
+        monkeypatch, {"data": {"id": "article-123"}}
+    )
+
+    assert result.status == "unknown"
+    assert result.remote_id == "article-123"
+    assert result.url is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://evil.example/article-123",
+        "http://medium.com/@writer/article-123",
+        "https://medium.com/@writer/article-123?draft=1",
+        "https://medium.com/@writer/article-123#comments",
+        "https://medium.com/@writer/article-123\n",
+        "https://medium.com/@writer/article-123 ",
+        "https://medium.com.evil.example/@writer/article-123",
+    ],
+)
+async def test_medium_rejects_noncanonical_article_url(monkeypatch, url):
+    result = await _publish_medium_response(
+        monkeypatch, {"data": {"id": "article-123", "url": url}}
+    )
+
+    assert result.status == "unknown"
+    assert result.remote_id == "article-123"
+    assert result.url is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "article_id",
+    [
+        True,
+        "article/123",
+        " article-123 ",
+        "x" * 129,
+    ],
+)
+async def test_medium_rejects_unsafe_article_id(monkeypatch, article_id):
+    result = await _publish_medium_response(
+        monkeypatch,
+        {"data": {"id": article_id, "url": "https://medium.com/@writer/article-123"}},
+    )
+
+    assert result.status == "unknown"
+    assert result.url is None
+
+
+@pytest.mark.asyncio
+async def test_medium_accepts_canonical_subdomain_permalink(monkeypatch):
+    result = await _publish_medium_response(
+        monkeypatch,
+        {"data": {"id": "article-123", "url": "https://writer.medium.com/article-123"}},
+    )
+
+    assert result.status == "posted"
+    assert result.remote_id == "article-123"
+    assert result.url == "https://writer.medium.com/article-123"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://medium.com/@writer/article-123?",
+        "https://medium.com/@writer/article-123#",
+        "https://@medium.com/@writer/article-123",
+        "https://a..medium.com/@writer/article-123",
+        "https://-writer.medium.com/@writer/article-123",
+        "https://writer-.medium.com/@writer/article-123",
+    ],
+)
+async def test_medium_rejects_malformed_canonical_permalink_forms(monkeypatch, url):
+    result = await _publish_medium_response(
+        monkeypatch, {"data": {"id": "article-123", "url": url}}
+    )
+
+    assert result.status == "unknown"
+    assert result.remote_id == "article-123"
+    assert result.url is None
+
+
+@pytest.mark.asyncio
+async def test_medium_malformed_success_envelope_is_unknown(monkeypatch):
+    result = await _publish_medium_response(monkeypatch, {"data": ["article-123"]})
+
+    assert result.status == "unknown"
+    assert result.remote_id is None
+    assert result.url is None

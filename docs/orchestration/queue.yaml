@@ -5058,3 +5058,172 @@ tasks:
     integration_status: INTEGRATED
     next_action: 'Product diff frozen; include P54-V/W in one full regression after preflight, then commit and push to github only.'
 
+  - id: P54-X
+    title: Require canonical Medium article evidence before reporting delivery
+    description: "Medium must not report posted from a non-empty article ID without a verified canonical article URL."
+    priority: high
+    category: reliability
+    status: INTEGRATED
+    owner_role: Integrations Engineer
+    owner_agent: audit_manual_platforms
+    base_sha: 7d45a752cef082f1dd95a2e58622878dcebde396
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/s9_growth/adapters.py
+      - tests/test_medium_adapter.py
+      - docs/WORKPLAN_20261221.md
+      - docs/CONTINUATION_STATE.md
+      - docs/orchestration/queue.yaml
+    depends_on: [P54-W]
+    blocked_by: []
+    p_refs: []
+    acceptance: "Medium returns posted only when the successful response is a dictionary containing a bounded scalar safe article ID and a canonical HTTPS permalink whose host is exactly medium.com or a subdomain of medium.com, with a non-empty path and no credentials, query, fragment, control characters, or whitespace. Missing, non-scalar, boolean, empty, overlong, unsafe IDs, missing/invalid/foreign-host URLs, or malformed successful envelopes return unknown without a fabricated public URL while retaining only a safe provider ID for reconciliation. Existing /me, authentication, explicit HTTP errors, and ambiguous transport behavior remain unchanged."
+    test_commands:
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_medium_adapter.py"
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_medium_adapter.py tests/test_crosspost_claim_gate_journal.py tests/test_distribution_journal_status_semantics.py"
+    retry_count: 0
+    attempt_limit: 2
+    started_at: '2026-12-22T04:00:00+03:00'
+    updated_at: '2026-12-22T04:13:31+03:00'
+    completed_at: '2026-12-22T04:13:31+03:00'
+    evidence:
+      - 'CODE_VERIFIED: read-only audit found MediumAdapter returns posted for any non-empty data.id and accepts arbitrary HTTPS URLs, including missing, foreign-host, query/fragment, and unsafe evidence.'
+      - 'CODE_VERIFIED: MediumAdapter now requires a bounded scalar article ID and a canonical HTTPS medium.com permalink with a non-empty path before returning posted; malformed envelopes and unsafe evidence remain unknown while safe IDs are retained for reconciliation.'
+      - 'TEST_VERIFIED: RED 13 failed/5 passed; focused GREEN 18 passed/0 failed/1.12s with the existing pytest-asyncio loop-scope warning.'
+      - 'TEST_VERIFIED: Medium plus claim/status/platform capability seam 155 passed/0 failed/1 warning/6.87s.'
+      - 'UNKNOWN: live Medium API behavior and public permalink reachability remain unobserved.'
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: INTEGRATED
+    next_action: 'P54-X and P54-Z are integrated and included in the 5511-pass frozen regression; live Medium behavior remains UNKNOWN, and the wave is ready for coordinated commit/push.'
+
+  - id: P54-Y
+    title: Require canonical Mastodon status evidence before reporting delivery
+    description: "Mastodon must not report posted from an arbitrary status ID or unbound HTTPS URL."
+    priority: high
+    category: reliability
+    status: INTEGRATED
+    owner_role: Integrations Engineer
+    owner_agent: audit_next_delivery_seam
+    base_sha: 7d45a752cef082f1dd95a2e58622878dcebde396
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/s9_growth/adapters.py
+      - tests/test_mastodon_adapter.py
+      - docs/WORKPLAN_20261221.md
+      - docs/CONTINUATION_STATE.md
+      - docs/orchestration/queue.yaml
+    depends_on: [P54-X]
+    blocked_by: []
+    p_refs: []
+    acceptance: "Mastodon returns posted only when the successful response is a dictionary containing a bounded scalar safe status ID and a canonical HTTPS URL whose normalized host and port exactly match the configured Mastodon instance, with a non-empty path whose final segment equals the ID and no credentials, query, fragment, control characters, or whitespace. Missing, malformed, non-scalar, boolean, empty, unsafe, mismatched, or foreign-host evidence returns unknown without a fabricated public URL while retaining only a safe provider ID for reconciliation. Existing credentials, HTTP errors, and ambiguous transport handling remain unchanged."
+    test_commands:
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_mastodon_adapter.py"
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_mastodon_adapter.py tests/test_crosspost_claim_gate_journal.py tests/test_distribution_journal_status_semantics.py"
+    retry_count: 0
+    attempt_limit: 2
+    started_at: '2026-12-22T04:19:56+03:00'
+    updated_at: '2026-12-22T04:29:54+03:00'
+    completed_at: '2026-12-22T04:39:01+03:00'
+    evidence:
+      - 'CODE_VERIFIED: read-only audit found MastodonAdapter accepts arbitrary IDs and any HTTPS URL, without binding the URL to the configured instance or status identity.'
+      - 'DOCUMENTED_ONLY: official Mastodon Status responses expose id and url; live provider behavior remains unobserved.'
+      - 'CODE_VERIFIED: P54-X changes remain present and were not overwritten; MastodonAdapter remains registered in ADAPTERS["mastodon"].'
+      - 'TEST_VERIFIED: RED 28 failed/4 passed; an intermediate gap probe was 1 failed/31 passed; focused GREEN 34 passed/0 failed/1.63s.'
+      - 'TEST_VERIFIED: coordinator rerun of Mastodon plus claim/journal/status seam: 119 passed/0 failed/5.24s; existing pytest-asyncio fixture-loop deprecation warning.'
+      - 'TEST_VERIFIED: compileall and git diff --check exited 0; queue_check reports 121 tasks/0 problems.'
+      - 'CODE_VERIFIED: posted Mastodon outcomes retain validated status IDs and canonical same-instance HTTPS URLs; malformed/ambiguous evidence remains unknown for reconciliation.'
+      - 'UNKNOWN: live Mastodon behavior and public URL reachability remain unobserved; full frozen suite is pending until the current implementation wave is frozen.'
+      - 'TEST_VERIFIED: coordinator reran focused Mastodon tests: 34 passed/0 failed/1.71s.'
+      - 'CODE_VERIFIED: independent coordinator review confirmed response ID and canonical same-instance URL binding; no unsupported API contract was added.'
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: INTEGRATED
+    next_action: 'P54-Y is accepted offline and included in the 5511-pass frozen regression; live Mastodon behavior remains UNKNOWN, and the wave is ready for coordinated commit/push.'
+
+  - id: P54-Z
+    title: Reject malformed Medium permalink authority and delimiters
+    description: "Close malformed canonical URL forms found by the P54-X independent review."
+    priority: high
+    category: reliability
+    status: INTEGRATED
+    owner_role: Integrations Engineer
+    owner_agent: coordinator
+    base_sha: 7d45a752cef082f1dd95a2e58622878dcebde396
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/s9_growth/adapters.py
+      - tests/test_medium_adapter.py
+      - docs/WORKPLAN_20261221.md
+      - docs/CONTINUATION_STATE.md
+      - docs/orchestration/queue.yaml
+    depends_on: [P54-X, P54-Y]
+    blocked_by: []
+    p_refs: []
+    acceptance: "Medium returns unknown, with no public URL, when a permalink contains a raw query or fragment delimiter (including empty delimiters), userinfo, or invalid DNS labels; valid HTTPS medium.com/subdomain hosts and safe non-empty paths remain accepted. Existing scalar article-ID validation, explicit port rejection, redirect behavior, and unknown-for-ambiguous behavior stay intact. Do not bind article ID to a slug without a verified provider contract."
+    test_commands:
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_medium_adapter.py"
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_medium_adapter.py tests/test_crosspost_claim_gate_journal.py tests/test_distribution_journal_status_semantics.py"
+    retry_count: 0
+    attempt_limit: 1
+    started_at: '2026-12-22T04:39:01+03:00'
+    updated_at: '2026-12-22T04:41:52+03:00'
+    completed_at: '2026-12-22T04:41:52+03:00'
+    evidence:
+      - 'TEST_VERIFIED: RED 6 failed/18 deselected/3.32s for empty ?/# delimiters, empty userinfo, empty DNS labels, and leading/trailing hyphens.'
+      - 'CODE_VERIFIED: Medium now rejects raw query/fragment delimiters, empty and non-empty userinfo, and malformed IDNA/DNS hostname labels while preserving valid Medium hosts and the existing port policy.'
+      - 'TEST_VERIFIED: focused Medium adapter suite: 24 passed/0 failed/1.05s.'
+      - 'TEST_VERIFIED: Medium plus claim/journal/status seam: 109 passed/0 failed/3.23s; existing pytest-asyncio loop-scope deprecation warning.'
+      - 'CODE_VERIFIED: independent reviewer confirmed the six RED forms are closed; no ID-to-slug binding or unverified encoded-path normalization was added.'
+      - 'UNKNOWN: encoded path canonicalization and live Medium behavior are outside the verified provider contract; no article-ID-to-slug binding is assumed.'
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: INTEGRATED
+    next_action: 'P54-Z is accepted offline and included in the 5511-pass frozen regression; live Medium behavior remains UNKNOWN, and the wave is ready for coordinated commit/push.'
+
+  - id: P54-AA
+    title: Reject malformed Reddit submission identity evidence
+    description: "Reddit must not report posted when response identity fields are malformed, contradictory, or normalized from unsafe values."
+    priority: high
+    category: reliability
+    status: INTEGRATED
+    owner_role: Integrations Engineer
+    owner_agent: coordinator
+    base_sha: 7d45a752cef082f1dd95a2e58622878dcebde396
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/s9_growth/adapters.py
+      - tests/test_reddit_adapter.py
+      - tests/test_reddit_scout_flair.py
+      - docs/WORKPLAN_20261221.md
+      - docs/CONTINUATION_STATE.md
+      - docs/orchestration/queue.yaml
+    depends_on: [P54-J, P54-Z]
+    blocked_by: []
+    p_refs: []
+    acceptance: "Reddit reports posted only when every supplied id/name field is a bounded safe scalar identity with no surrounding whitespace and agrees with every other identity and canonical permalink ID. Any malformed-present identity suppresses remote_id. If `things` is present, it must contain exactly one dictionary of kind t3 with dictionary data. Every supplied nested permalink and top-level URL must be canonical, whitespace/control-free, bind to the subreddit and identity, and agree with the other URL evidence. Missing, malformed, or ambiguous evidence returns unknown without a public URL; only an unambiguous safe ID may remain for reconciliation. Do not retry ambiguous publication."
+    test_commands:
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_reddit_adapter.py"
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_reddit_adapter.py tests/test_reddit_scout_flair.py tests/test_crosspost_claim_gate_journal.py tests/test_distribution_journal_status_semantics.py"
+    retry_count: 0
+    attempt_limit: 1
+    started_at: '2026-12-22T04:41:52+03:00'
+    updated_at: '2026-12-22T05:05:34+03:00'
+    completed_at: '2026-12-22T05:05:34+03:00'
+    evidence:
+      - 'CODE_VERIFIED: read-only audit found booleans can become IDs, IDs are unbounded, malformed falsey id values can fall through to a valid name, and surrounding whitespace is stripped before validation.'
+      - 'TEST_VERIFIED: RED 7 failed/17 deselected/1.25s for boolean ID, overlong ID, falsey malformed id fallback, whitespace-bearing id/name, and conflicting top-level versus nested IDs.'
+      - 'TEST_VERIFIED: follow-up RED 8 failed/2 passed/18 deselected for unsafe identity remote_id retention, three whitespace-padded permalinks, and conflicting permalink evidence.'
+      - 'TEST_VERIFIED: response-envelope RED 2 failed/28 deselected for a wrong Reddit thing kind and multiple returned things.'
+      - 'CODE_VERIFIED: malformed identity fields now clear remote_id; every supported permalink evidence field must validate and canonicalize to the same URL; present things must be exactly one t3 dictionary with dictionary data.'
+      - 'TEST_VERIFIED: Reddit adapter 36 passed/0 failed/1.14s; Reddit adapter + flair + claim/journal/status seam 133 passed/0 failed/3.25s.'
+      - 'TEST_VERIFIED: compileall and git diff --check exited 0; queue validation reports 123 tasks/0 problems.'
+      - 'CODE_VERIFIED: independent review found no blocker in the three permalink/identity fixes and requested additional malformed-things envelope cases; those tests are now present. Live Reddit response envelope remains unobserved.'
+      - 'CODE_VERIFIED: final independent review accepted the expanded identity, permalink and response-envelope contract; live Reddit response-shape compatibility remains UNKNOWN.'
+      - 'TEST_VERIFIED: frozen full suite 5511 passed/0 failed/33 skipped/4 xfailed/2 warnings/567.52s; native exit code 0.'
+      - 'UNKNOWN: live Reddit API behavior and post URL reachability remain unobserved; only offline response contracts are in scope.'
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: INTEGRATED
+    next_action: 'Review the frozen diff and recheck github/main, then create one logical commit and push only to github/main; inspect remote CI before claiming rollout success.'
+

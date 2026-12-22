@@ -593,6 +593,62 @@ class XAdapter:
 
 
 # ------------------------------------------------------------------ Mastodon
+_MASTODON_STATUS_ID = re.compile(r"[1-9][0-9]{0,127}\Z")
+
+
+def _safe_mastodon_status_id(value: object) -> str | None:
+    """Return a bounded canonical positive decimal Mastodon status ID."""
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        return None
+    candidate = str(value)
+    return candidate if _MASTODON_STATUS_ID.fullmatch(candidate) else None
+
+
+def _canonical_mastodon_status_url(
+    value: object, instance: str, remote_id: str
+) -> str | None:
+    """Accept a clean status URL bound to the configured instance origin."""
+    if not isinstance(value, str) or not value:
+        return None
+    if any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in value):
+        return None
+    # urlsplit discards empty delimiters, so inspect the raw URL as well.
+    if "?" in value or "#" in value:
+        return None
+
+    from urllib.parse import urlsplit
+
+    try:
+        parsed = urlsplit(value)
+        configured = urlsplit(instance)
+        parsed_port = parsed.port
+        configured_port = configured.port
+    except ValueError:
+        return None
+    host = (parsed.hostname or "").rstrip(".").casefold()
+    configured_host = (configured.hostname or "").rstrip(".").casefold()
+    if (
+        parsed.scheme.casefold() != "https"
+        or not host
+        or host != configured_host
+        or (parsed_port if parsed_port is not None else 443)
+        != (configured_port if configured_port is not None else 443)
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or not parsed.path
+        or parsed.path == "/"
+        or parsed.path.endswith("/")
+        or any(segment in {"", ".", ".."} for segment in parsed.path.split("/")[1:])
+    ):
+        return None
+    status_id = _safe_mastodon_status_id(parsed.path.rsplit("/", 1)[-1])
+    if status_id is None or status_id != remote_id:
+        return None
+    return value
+
+
 class MastodonAdapter:
     """Publish a native text status to the configured Mastodon instance."""
 
@@ -641,17 +697,26 @@ class MastodonAdapter:
                 )
                 response.raise_for_status()
                 result = response.json()
-            remote_id = str(result.get("id") or "")
-            raw_url = str(result.get("url") or "")
-            url = raw_url if raw_url.startswith("https://") else None
-            if not remote_id and not url:
+            if not isinstance(result, dict):
                 return CrosspostResult(
                     platform=self.platform, status="unknown",
-                    error="Mastodon accepted a response without a verifiable status ID.",
+                    error="Mastodon returned a malformed status response; reconcile before retrying.",
+                )
+            remote_id = _safe_mastodon_status_id(result.get("id"))
+            url = (
+                _canonical_mastodon_status_url(result.get("url"), instance, remote_id)
+                if remote_id is not None
+                else None
+            )
+            if remote_id is None or url is None:
+                return CrosspostResult(
+                    platform=self.platform, status="unknown",
+                    remote_id=remote_id,
+                    error="Mastodon returned no canonical status evidence; reconcile before retrying.",
                 )
             return CrosspostResult(
                 platform=self.platform, status="posted",
-                remote_id=remote_id or None, url=url,
+                remote_id=remote_id, url=url,
             )
         except Exception as exc:  # noqa: BLE001 - ambiguous writes must not be retried blindly
             status = crosspost_error_status(exc)
@@ -760,6 +825,74 @@ class RedditAdapter:
     max_body = 40_000
     token_url = "https://www.reddit.com/api/v1/access_token"
     submit_url = "https://oauth.reddit.com/api/submit"
+    _post_id_re = re.compile(r"[0-9a-z]{1,64}\Z")
+    _post_name_re = re.compile(r"t3_([0-9a-z]{1,64})\Z")
+
+    @classmethod
+    def _safe_response_post_id(cls, value: object) -> str | None:
+        """Validate a scalar Reddit post ID without normalizing bad evidence."""
+        if isinstance(value, bool) or not isinstance(value, (str, int)):
+            return None
+        candidate = str(value)
+        if isinstance(value, str) and candidate != candidate.strip():
+            return None
+        return candidate if cls._post_id_re.fullmatch(candidate) else None
+
+    @classmethod
+    def _safe_response_post_name(cls, value: object) -> str | None:
+        """Return the post ID from a canonical Reddit t3 fullname."""
+        if not isinstance(value, str) or value != value.strip():
+            return None
+        match = cls._post_name_re.fullmatch(value)
+        return match.group(1) if match else None
+
+    @staticmethod
+    def _canonical_response_permalink(
+        value: object, subreddit: str, remote_id: str
+    ) -> str | None:
+        """Validate Reddit permalink evidence without normalizing unsafe input."""
+        if not isinstance(value, str) or not value:
+            return None
+        if any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in value):
+            return None
+        # urlsplit discards empty query/fragment delimiters, which are still
+        # non-canonical response evidence and must be rejected explicitly.
+        if "?" in value or "#" in value:
+            return None
+
+        from urllib.parse import urlsplit
+
+        try:
+            parsed = urlsplit(value)
+            port = parsed.port
+        except ValueError:
+            return None
+        if parsed.scheme or parsed.netloc:
+            host = (parsed.hostname or "").casefold()
+            valid_origin = (
+                parsed.scheme.casefold() == "https"
+                and host in {"reddit.com", "www.reddit.com", "old.reddit.com"}
+                and parsed.username is None
+                and parsed.password is None
+                and port in {None, 443}
+            )
+        else:
+            valid_origin = not value.startswith("//")
+
+        permalink_path = re.fullmatch(
+            rf"/r/{re.escape(subreddit)}/comments/([0-9a-z]+)(?:/[A-Za-z0-9_-]+)?/?",
+            parsed.path,
+            flags=re.IGNORECASE,
+        )
+        if (
+            not valid_origin
+            or permalink_path is None
+            or permalink_path.group(1).casefold() != remote_id
+            or parsed.query
+            or parsed.fragment
+        ):
+            return None
+        return f"https://www.reddit.com{parsed.path}"
 
     def __init__(self) -> None:
         self._token = ""
@@ -981,70 +1114,69 @@ class RedditAdapter:
 
         data = result_body.get("data")
         data = data if isinstance(data, dict) else {}
-        things = data.get("things")
-        things = things if isinstance(things, list) else []
-        submitted = things[0].get("data") if things and isinstance(things[0], dict) else {}
-        submitted = submitted if isinstance(submitted, dict) else {}
-        raw_id = submitted.get("id") or data.get("id")
-        raw_name = submitted.get("name") or data.get("name")
-        remote_id = str(raw_id or "").strip().lower()
-        name = str(raw_name or "").strip().lower()
-        if not remote_id and re.fullmatch(r"t3_[0-9a-z]+", name):
-            remote_id = name[3:]
-        if not re.fullmatch(r"[0-9a-z]+", remote_id):
-            remote_id = ""
-        if name and name != f"t3_{remote_id}":
-            remote_id = ""
-
-        permalink = submitted.get("permalink")
-        if not permalink:
-            permalink = data.get("url")
-        url = None
-        if isinstance(permalink, str) and remote_id:
-            from urllib.parse import urlsplit
-
-            try:
-                parsed = urlsplit(permalink.strip())
-                if parsed.scheme or parsed.netloc:
-                    host = (parsed.hostname or "").lower()
-                    port = parsed.port
-                    valid_host = (
-                        parsed.scheme == "https"
-                        and host in {"reddit.com", "www.reddit.com", "old.reddit.com"}
-                        and parsed.username is None
-                        and parsed.password is None
-                        and port in {None, 443}
-                    )
-                else:
-                    valid_host = not permalink.strip().startswith("//")
-                permalink_path = re.fullmatch(
-                    rf"/r/{re.escape(subreddit)}/comments/([0-9a-z]+)(?:/[A-Za-z0-9_-]+)?/?",
-                    parsed.path,
-                    flags=re.IGNORECASE,
+        submitted = {}
+        if "things" in data:
+            things = data["things"]
+            if (
+                not isinstance(things, list)
+                or len(things) != 1
+                or not isinstance(things[0], dict)
+                or things[0].get("kind") != "t3"
+                or not isinstance(things[0].get("data"), dict)
+            ):
+                return CrosspostResult(
+                    platform=self.platform,
+                    status="unknown",
+                    error="Reddit returned an ambiguous submission response; reconcile before retrying.",
                 )
-                if (
-                    valid_host
-                    and permalink_path
-                    and permalink_path.group(1).lower() == remote_id
-                    and not parsed.query
-                    and not parsed.fragment
-                ):
-                    url = (
-                        permalink.strip()
-                        if parsed.scheme == "https"
-                        else f"https://www.reddit.com{parsed.path}"
-                    )
-            except ValueError:
-                url = None
+            submitted = things[0]["data"]
+        response_ids: list[str] = []
+        malformed_identity = False
+        for source in (data, submitted):
+            if "id" in source:
+                post_id = self._safe_response_post_id(source["id"])
+                if post_id is None:
+                    malformed_identity = True
+                else:
+                    response_ids.append(post_id)
+            if "name" in source:
+                post_id = self._safe_response_post_name(source["name"])
+                if post_id is None:
+                    malformed_identity = True
+                else:
+                    response_ids.append(post_id)
+        unique_response_ids = set(response_ids)
+        remote_id = next(iter(unique_response_ids)) if len(unique_response_ids) == 1 else None
+        identity_verified = (
+            bool(response_ids)
+            and not malformed_identity
+            and len(unique_response_ids) == 1
+        )
+        if malformed_identity:
+            remote_id = None
 
-        if not remote_id or not url:
+        permalink_evidence = []
+        if "permalink" in submitted:
+            permalink_evidence.append(submitted["permalink"])
+        if "url" in data:
+            permalink_evidence.append(data["url"])
+        url = None
+        if permalink_evidence and identity_verified and remote_id:
+            validated_permalinks = [
+                self._canonical_response_permalink(value, subreddit, remote_id)
+                for value in permalink_evidence
+            ]
+            if all(validated_permalinks) and len(set(validated_permalinks)) == 1:
+                url = validated_permalinks[0]
+
+        if not identity_verified or not remote_id or not url:
             # A success-shaped but unidentifiable response is not proof that
             # nothing was posted. S9 will mark it unknown and block auto-retry.
             return CrosspostResult(
                 platform=self.platform,
                 status="unknown",
                 remote_id=remote_id or None,
-                error="Reddit returned no post identifier; verify the subreddit before retrying.",
+                error="Reddit returned no unambiguous post identity and permalink evidence; reconcile before retrying.",
             )
         return CrosspostResult(
             platform=self.platform,
@@ -2034,6 +2166,74 @@ class MediumAdapter:
     api_url = "https://api.medium.com/v1"
     max_title = 100
     max_body = 100_000
+    _safe_article_id_re = re.compile(r'[A-Za-z0-9_-]{1,128}\Z')
+    _dns_label_re = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\Z')
+
+    @classmethod
+    def _valid_dns_hostname(cls, hostname: str) -> bool:
+        """Accept a DNS hostname with valid IDNA labels and lengths."""
+        try:
+            ascii_host = hostname.encode('idna').decode('ascii')
+        except (UnicodeError, ValueError):
+            return False
+        if not ascii_host or len(ascii_host) > 253:
+            return False
+        labels = ascii_host.split('.')
+        return all(
+            len(label) <= 63 and cls._dns_label_re.fullmatch(label) is not None
+            for label in labels
+        )
+
+    @classmethod
+    def _safe_article_id(cls, value: object) -> str | None:
+        """Keep only a bounded scalar article ID safe for reconciliation."""
+        if isinstance(value, bool) or not isinstance(value, (str, int)):
+            return None
+        candidate = str(value)
+        if isinstance(value, str) and candidate != candidate.strip():
+            return None
+        return candidate if cls._safe_article_id_re.fullmatch(candidate) else None
+
+    @staticmethod
+    def _canonical_permalink(value: object) -> str | None:
+        """Accept only an HTTPS Medium permalink with no URL injection surface."""
+        if not isinstance(value, str) or not value:
+            return None
+        if any(ord(char) < 32 or ord(char) == 127 or char.isspace() for char in value):
+            return None
+        # urlsplit drops empty query/fragment delimiters, but they are still
+        # non-canonical evidence and must not be treated as a clean permalink.
+        if '?' in value or '#' in value:
+            return None
+
+        from urllib.parse import urlsplit
+
+        try:
+            parsed = urlsplit(value)
+            port = parsed.port
+        except ValueError:
+            return None
+        host = (parsed.hostname or '').casefold()
+        if (
+            parsed.scheme != 'https'
+            or not host
+            or (host != 'medium.com' and not host.endswith('.medium.com'))
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.netloc.casefold() != host
+            or not MediumAdapter._valid_dns_hostname(host)
+            or port is not None
+            or parsed.query
+            or parsed.fragment
+            or not parsed.path
+            or parsed.path == '/'
+            or not parsed.path.startswith('/')
+            or '//' in parsed.path
+            or '/./' in parsed.path
+            or '/../' in parsed.path
+        ):
+            return None
+        return value
 
     def _token(self) -> str:
         return str(getattr(get_settings(), "medium_access_token", "") or "").strip()
@@ -2101,7 +2301,7 @@ class MediumAdapter:
             try:
                 response = await client.post(f"{self.api_url}/users/{author_id}/posts", json=request_body)
                 response.raise_for_status()
-                article = response.json().get("data") or {}
+                envelope = response.json()
             except Exception as exc:  # noqa: BLE001 - the publish side effect may be ambiguous
                 status = crosspost_error_status(exc)
                 return CrosspostResult(
@@ -2109,14 +2309,32 @@ class MediumAdapter:
                     error=f'Medium publish request failed ({type(exc).__name__}).',
                     retry_after_seconds=crosspost_retry_after_seconds(exc),
                 )
+            if not isinstance(envelope, dict) or not isinstance(envelope.get('data'), dict):
+                return CrosspostResult(
+                    platform=self.platform,
+                    status='unknown',
+                    error='Medium returned a malformed article envelope; reconcile before retrying.',
+                )
+            article = envelope['data']
 
-        remote_id = str(article.get("id") or "").strip()
-        article_url = str(article.get("url") or "").strip()
+        remote_id = self._safe_article_id(article.get('id'))
+        article_url = self._canonical_permalink(article.get('url'))
         if not remote_id:
-            return CrosspostResult(platform=self.platform, status='unknown', error='Medium returned no article ID; reconcile before retrying.')
+            return CrosspostResult(
+                platform=self.platform,
+                status='unknown',
+                error='Medium returned no safe article ID; reconcile before retrying.',
+            )
+        if not article_url:
+            return CrosspostResult(
+                platform=self.platform,
+                status='unknown',
+                remote_id=remote_id,
+                error='Medium returned no canonical article URL; reconcile before retrying.',
+            )
         return CrosspostResult(
             platform=self.platform, status='posted', remote_id=remote_id,
-            url=article_url if article_url.startswith('https://') else None,
+            url=article_url,
         )
 
 
