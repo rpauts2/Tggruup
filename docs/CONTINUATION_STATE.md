@@ -598,3 +598,25 @@ process restart, production write, CI or push was performed.
 - After freezing product edits, the complete suite finished with **5384 passed, 0 failed, 33 skipped, 4 xfailed, 2 warnings in 684.75s** and native exit code `0`.
 - Queue remained **117 tasks, 0 problems**. Compileall, `node --check`, secret scan, and diff-check were green.
 - No live calls, publications, production DB writes, process restarts, commits, pushes, or remote CI checks were performed. Live provider behavior and public URL reachability remain `UNKNOWN`.
+
+## Checkpoint 2026-12-22 - P54-V/W accepted; P50-D reconciled
+
+- P54-V is integrated offline after coordinator review. Discord requires a
+  dictionary response with scalar canonical snowflake IDs for message, channel
+  and guild before `posted` or URL construction; malformed evidence is
+  `unknown` and retains only a safe message ID. RED was 17 failed/4 passed; the
+  coordinator seam rerun was **108 passed, 0 failed, 9.62s**.
+- P54-W is integrated offline after coordinator review. X validates a bounded
+  canonical positive ASCII decimal post ID before reporting `posted` or building
+  the status URL; malformed evidence remains `unknown` without a fabricated ID.
+- P50-D is reconciled and accepted as already implemented by the attribution
+  contract. Exact `(platform, material_key)` joins prevent Telegram evidence
+  from proving Dzen measurement; the explicit inverse-direction regression is a
+  documented coverage gap, not a product defect.
+- The frozen full regression finished with **5440 passed, 33 skipped, 4 xfailed,
+  2 warnings in 622.64s**, native exit code `0`. Live Discord/X behavior, public
+  URL reachability, production rollout and remote CI remain `UNKNOWN`; no live
+  calls, publication or production writes occurred.
+- Next: run final preflight, review the complete diff, commit this logical wave,
+  push only to remote `github`, then observe remote CI without claiming success
+  until it is actually reported.

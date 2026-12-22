@@ -160,7 +160,8 @@ def test_x_oauth_callback_does_not_echo_code_or_token(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_x_adapter_posts_with_oauth_user_token(monkeypatch):
+@pytest.mark.parametrize("valid_id", ["123456789", 1, "1", 12345678901234567890, "12345678901234567890"])
+async def test_x_adapter_posts_with_oauth_user_token(monkeypatch, valid_id):
     import httpx
     from tgfarm.core.schemas import CrosspostPayload
     from tgfarm.s9_growth import adapters
@@ -168,7 +169,7 @@ async def test_x_adapter_posts_with_oauth_user_token(monkeypatch):
 
     class PostResponse(FakeResponse):
         def __init__(self):
-            super().__init__({"data": {"id": "123456789"}})
+            super().__init__({"data": {"id": valid_id}})
 
     class FakePostClient(FakeXOAuthClient):
         calls = []
@@ -190,10 +191,74 @@ async def test_x_adapter_posts_with_oauth_user_token(monkeypatch):
         platform="x", title="Hello X", text="A useful post"
     ))
     assert result.status == "posted"
-    assert result.remote_id == "123456789"
-    assert result.url == "https://x.com/i/status/123456789"
+    assert result.remote_id == str(valid_id)
+    assert result.url == f"https://x.com/i/status/{valid_id}"
     assert FakePostClient.calls[0][0] == "https://api.x.com/2/tweets"
     assert FakePostClient.calls[0][1]["headers"]["Authorization"] == "Bearer user-context-token"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "response_body",
+    [
+        {"data": {"id": invalid_id}}
+        for invalid_id in [
+            None,
+            "",
+            0,
+            "0",
+            "0" * 20,
+            "01",
+            "123456789/evil",
+            "123456789?next=evil",
+            "123456789#fragment",
+            "123456789\n",
+            " 123456789",
+            "123456789 ",
+            "abc",
+            "9" * 21,
+            {"id": "123456789"},
+            ["123456789"],
+            False,
+            True,
+            1.0,
+            "\u0661\u0662\u0663",
+            "\uff11\uff12\uff13",
+        ]
+    ] + [None, [], False, "", {}, {"data": None}, {"data": []}, {"data": False}, {"data": "123"}, {"data": {}}],
+)
+async def test_x_adapter_fails_closed_on_malformed_success_id(monkeypatch, response_body):
+    import httpx
+    from tgfarm import x_oauth
+    from tgfarm.core.schemas import CrosspostPayload
+    from tgfarm.s9_growth import adapters
+
+    class PostResponse(FakeResponse):
+        def __init__(self):
+            super().__init__(response_body)
+
+    class FakePostClient(FakeXOAuthClient):
+        calls = []
+
+        async def post(self, url, **kwargs):
+            self.calls.append((url, kwargs))
+            return PostResponse()
+
+    monkeypatch.setattr(adapters, "get_settings", lambda: SimpleNamespace(
+        x_access_token="t", x_refresh_token="r", x_user_id="1",
+    ))
+
+    async def token():
+        return "tok"
+
+    monkeypatch.setattr(x_oauth, "get_valid_x_access_token", token)
+    monkeypatch.setattr(httpx, "AsyncClient", FakePostClient)
+    result = await adapters.XAdapter().publish(CrosspostPayload(
+        platform="x", title="Hello X", text="A useful post"
+    ))
+    assert result.status == "unknown"
+    assert result.remote_id is None
+    assert result.url is None
 
 
 @pytest.mark.asyncio

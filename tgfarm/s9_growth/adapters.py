@@ -509,6 +509,17 @@ class VkAdapter:
 
 
 # ------------------------------------------------------------------------- X
+_X_POST_ID = re.compile(r"[1-9][0-9]{0,19}\Z")
+
+
+def _safe_x_post_id(value: object) -> str | None:
+    """Return a canonical positive decimal X post ID safe for URLs."""
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        return None
+    candidate = str(value)
+    return candidate if _X_POST_ID.fullmatch(candidate) else None
+
+
 class XAdapter:
     platform = "x"
     max_title = 100
@@ -556,8 +567,11 @@ class XAdapter:
                     json={"text": self._tweet_text(payload)},
                 )
                 resp.raise_for_status()
-            tweet_id = str(resp.json().get("data", {}).get("id", ""))
-            if not tweet_id:
+            body = resp.json()
+            data = body.get("data") if isinstance(body, dict) else None
+            raw_tweet_id = data.get("id") if isinstance(data, dict) else None
+            tweet_id = _safe_x_post_id(raw_tweet_id)
+            if tweet_id is None:
                 return CrosspostResult(
                     platform=self.platform, status="unknown",
                     error="X returned a response without a verifiable post ID.",
@@ -1657,6 +1671,24 @@ class TikTokAdapter:
 
 
 # -------------------------------------------------------------------- Discord
+_DISCORD_SAFE_RAW_ID = re.compile(r"[1-9][0-9]{0,21}\Z")
+_DISCORD_SNOWFLAKE_ID = re.compile(r"[1-9][0-9]{16,21}\Z")
+
+
+def _discord_safe_raw_id(value: object) -> str | None:
+    """Keep a bounded scalar message ID for reconciliation without URL syntax."""
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        return None
+    candidate = str(value)
+    return candidate if _DISCORD_SAFE_RAW_ID.fullmatch(candidate) else None
+
+
+def _discord_snowflake_id(value: object) -> str | None:
+    """Return only canonical ASCII Discord snowflake IDs."""
+    candidate = _discord_safe_raw_id(value)
+    return candidate if candidate and _DISCORD_SNOWFLAKE_ID.fullmatch(candidate) else None
+
+
 class DiscordAdapter:
     """Publish a safe text message through an owner-managed Discord webhook."""
 
@@ -1736,19 +1768,19 @@ class DiscordAdapter:
                 retry_after_seconds=crosspost_retry_after_seconds(exc),
             )
 
-        message_id = str(result.get("id") or "") if isinstance(result, dict) else ""
-        if not message_id:
+        raw_message_id = result.get("id") if isinstance(result, dict) else None
+        safe_message_id = _discord_safe_raw_id(raw_message_id)
+        message_id = _discord_snowflake_id(raw_message_id)
+        channel_id = _discord_snowflake_id(result.get("channel_id")) if isinstance(result, dict) else None
+        guild_id = _discord_snowflake_id(result.get("guild_id")) if isinstance(result, dict) else None
+        if not message_id or not channel_id or not guild_id:
             return CrosspostResult(
                 platform=self.platform,
                 status="unknown",
-                error="Discord did not return a message ID; check the channel before retrying.",
+                remote_id=safe_message_id,
+                error="Discord did not return canonical message, channel and guild IDs; check the channel before retrying.",
             )
-        channel_id = str(result.get("channel_id") or "")
-        guild_id = str(result.get("guild_id") or "")
-        message_url = (
-            f"https://discord.com/channels/{guild_id}/{channel_id}/{message_id}"
-            if guild_id and channel_id else None
-        )
+        message_url = f"https://discord.com/channels/{guild_id}/{channel_id}/{message_id}"
         return CrosspostResult(
             platform=self.platform,
             status="posted",

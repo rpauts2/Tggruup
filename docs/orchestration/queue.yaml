@@ -3570,11 +3570,11 @@ tasks:
     description: "RED duplicate Dzen receipts count one material; Telegram-origin PostStat must not prove Dzen measurement. Define platform-specific evidence contract before implementation; do not migrate production or silently fabricate provenance absent in schema."
     priority: high
     category: reliability
-    status: BACKLOG
+    status: INTEGRATED
     owner_role: "Analytics Engineer"
-    owner_agent: null
+    owner_agent: audit_vk_delivery
     base_sha: 7f227590993d2aa5bdd8d9186547f213f210c7be
-    worktree: null
+    worktree: .
     branch: main
     allowed_paths:
       - tgfarm/s8_analytics/attribution.py
@@ -3586,19 +3586,23 @@ tasks:
     acceptance: "RED duplicate Dzen receipts count one material; Telegram-origin PostStat must not prove Dzen measurement. Define platform-specific evidence contract before implementation; do not migrate production or silently fabricate provenance absent in schema."
     test_commands:
       - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_dzen_attribution_provenance.py tests/test_w24m_attribution.py tests/test_dzen_analytics.py tests/test_attribution_platform_scope.py"
-    review_status: PENDING
-    integration_status: NOT_INTEGRATED
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: INTEGRATED
     retry_count: 0
     attempt_limit: 2
     started_at: null
-    updated_at: '2026-12-13T11:46:32+00:00'
-    completed_at: null
+    updated_at: '2026-12-22T03:55:00+03:00'
+    completed_at: '2026-12-22T03:55:00+03:00'
     evidence:
       - "HISTORICAL CODE_VERIFIED: follow-up identified by initial P49 audit before implementation; subsequent evidence records current offline acceptance. Live effect remains UNKNOWN."
       - "CODE_VERIFIED by read-only audit: PostStat has no platform/collector/remote identity. TG, Dzen and VK write by post_id; latest/max readers feed S8/S12. Current Channel.platform is mutable configuration, not historical provenance."
       - "UNKNOWN: historical per-platform measurement origin; do not infer it from impressions/opens or a Dzen receipt. P51-A separates safe material receipt deduplication."
       - "CODE_VERIFIED: design audit also found direct consumers style/distribution/API/coverage/freshness and persistent metric-derived S12 lessons. Proposed staged contract recorded in WORKPLAN_20261213.md; implementation remains UNKNOWN."
-    next_action: "Proposed contract documented in WORKPLAN_20261213.md: schema/identity, writers, decision readers, versioned learning, reporting, owner rollout. Prepare individually scoped packages before edits; current narrow allowed_paths do not authorize the full migration. Keep historical origin UNKNOWN."
+      - "CODE_VERIFIED: current attribution joins bind material evidence by exact (platform, material_key); a Telegram-origin PostStat cannot prove a Dzen measurement, and legacy compatibility accepts only Dzen-owned legacy rows. P51-A material receipt deduplication is already consumed by the attribution path."
+      - "TEST_VERIFIED: existing attribution, diagnostics, analytics, and platform-scope suites cover duplicate material collapsing and the reverse foreign-platform rejection; the final frozen regression was 5440 passed, 33 skipped, 4 xfailed, 2 warnings, 622.64s."
+      - "COVERAGE_GAP: no dedicated inverse-direction test named for a known Telegram snapshot paired with a Dzen receipt was added in this reconciliation; the read-only audit found no product defect."
+      - "UNKNOWN: historical live per-platform measurement origin and production rollout remain unobserved; no backfill or fabricated provenance was performed."
+    next_action: "Keep P50-D closed; optionally add the explicit inverse-direction regression in a separate test-only slice if coverage prioritization warrants it."
 
   - id: P50-E
     title: "Require material evidence when reconciling publication outcomes"
@@ -4984,4 +4988,73 @@ tasks:
     review_status: COORDINATOR_ACCEPTED
     integration_status: INTEGRATED
     next_action: 'P54-U included in the frozen full regression run; live provider behavior remains UNKNOWN.'
+
+
+  - id: P54-V
+    title: Require verified Discord message identity and canonical URL
+    description: "Discord must not report posted from an arbitrary webhook response ID or from a missing/unsafe channel URL."
+    priority: high
+    category: reliability
+    status: INTEGRATED
+    owner_role: Integrations Engineer
+    owner_agent: audit_discord_delivery
+    base_sha: a3bbb57
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/s9_growth/adapters.py
+      - tests/test_discord_adapter.py
+    depends_on: [P54-J]
+    blocked_by: []
+    p_refs: []
+    acceptance: "Discord returns posted only when the successful webhook response is a dict containing scalar canonical snowflake IDs for message, channel, and guild (17-22 ASCII digits), and constructs exactly https://discord.com/channels/<guild>/<channel>/<message>. Missing, malformed, non-scalar, boolean, zero, wrong-length, whitespace-bearing, path/query/fragment-injection, or otherwise unsafe IDs return unknown without a public URL while preserving only a safe scalar message ID for reconciliation. Existing webhook validation, explicit HTTP errors, and ambiguous transport handling remain unchanged."
+    test_commands:
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_discord_adapter.py tests/test_crosspost_claim_gate_journal.py tests/test_distribution_journal_status_semantics.py"
+    retry_count: 0
+    attempt_limit: 2
+    started_at: '2026-12-22T03:05:00+03:00'
+    updated_at: '2026-12-22T03:18:00+03:00'
+    completed_at: '2026-12-22T03:18:00+03:00'
+    evidence:
+      - 'CODE_VERIFIED: Discord requires a dict success envelope and scalar nonzero ASCII snowflake IDs for message, channel and guild before posted or URL construction; malformed evidence remains unknown with safe message-ID retention.'
+      - 'TEST_VERIFIED: RED 17 failed/4 passed; focused Discord suite 23 passed/0 failed/1.72s; Discord plus claim/status seam 108 passed/0 failed/5.43s.'
+      - 'TEST_VERIFIED: Coordinator rerun of Discord plus claim/status seam 108 passed/0 failed/9.62s; compileall and git diff --check exit 0.'
+      - 'UNKNOWN: live Discord API behavior and public URL reachability remain unobserved.'
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: INTEGRATED
+    next_action: 'Release adapters.py ownership to P54-W; include P54-V in the next frozen full regression.'
+
+  - id: P54-W
+    title: Validate X post identity before reporting delivery
+    description: "X must not report posted or construct a status URL from an arbitrary data.id response value."
+    priority: high
+    category: reliability
+    status: INTEGRATED
+    owner_role: Integrations Engineer
+    owner_agent: audit_x_delivery
+    base_sha: a3bbb57
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/s9_growth/adapters.py
+      - tests/test_x_oauth.py
+    depends_on: [P54-V]
+    blocked_by: []
+    p_refs: []
+    acceptance: "X returns posted only for a bounded canonical positive decimal post ID from the response data object, using a scalar value of 1-20 ASCII digits with no leading zero, whitespace or URL syntax; only then may it construct https://x.com/i/status/<id>. Missing, malformed, non-scalar, boolean, zero, whitespace-bearing, path/query/fragment-injection, control-character, or overlong IDs return unknown without a public URL while preserving only a safe scalar provider ID for reconciliation. Existing OAuth, HTTP error, and ambiguous transport handling remain unchanged."
+    test_commands:
+      - "NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_x_oauth.py tests/test_crosspost_claim_gate_journal.py tests/test_distribution_journal_status_semantics.py"
+    retry_count: 0
+    attempt_limit: 2
+    started_at: '2026-12-22T03:20:00+03:00'
+    updated_at: '2026-12-22T03:32:00+03:00'
+    completed_at: '2026-12-22T03:32:00+03:00'
+    evidence:
+      - 'CODE_VERIFIED: XAdapter.publish validates dictionary body/data envelopes and canonical positive ASCII decimal IDs before posted or URL construction; invalid evidence remains unknown without a fabricated remote ID.'
+      - 'TEST_VERIFIED: Initial RED 12 failed/1 passed; coordinator review reopened the zero-ID gap. Additional RED 4 failed/33 passed/3 deselected/1.24s; focused GREEN 40 passed/0 failed/1 warning/1.84s.'
+      - 'TEST_VERIFIED: Coordinator final Discord/X plus claim/status seam 148 passed/0 failed/1 warning/4.02s; positive integer/string boundary IDs and malformed envelopes covered.'
+      - 'UNKNOWN: live X API behavior and public URL reachability remain unobserved.'
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: INTEGRATED
+    next_action: 'Product diff frozen; include P54-V/W in one full regression after preflight, then commit and push to github only.'
 
