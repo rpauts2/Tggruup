@@ -207,9 +207,9 @@ tasks:
       - "OBSERVED: первая версия теста имела дыру — M1 переживал, потому что ветка 'generated' печатала случайный токен, которого тест не знал"
       - "GIT_VERIFIED: 7e58455 (`sec(cli): stop writing the admin API token into the startup output`) — ancestor of main@183daa4 и одновременно HEAD github/main: интеграция и пуш доказаны одним замером refs/remotes/github/main"
     next_action: >
-      Остаток назван и не сделан: `tgfarm/desktop.py:419` и `:519` кладут токен в
-      `?token=` URL браузера (значения вырезаются из логов `api.py:3152`). Отдельный
-      пакет, требует согласия оператора на смену механизма десктопа.
+      Остаток Desktop URL закрыт в P48-A; повторная реализация не требуется.
+      Изолированный native runtime smoke P58-B прошёл 8/8;
+      product-native E2E остаётся UNKNOWN.
 
   - id: W24-B
     description: "О процесс, который может назвать свою сборку: 582 ленивых импорта в 66 модулях означают, что git rev-parse HEAD не описывает запущенный код"
@@ -5258,7 +5258,7 @@ tasks:
       - 'UNKNOWN: no live Telegram Bot API call was made.'
     review_status: AUDIT_ACCEPTED
     integration_status: VERIFIED
-    next_action: 'Implement a narrow fail-closed regression and verify the existing journal consumer without live Telegram.'
+    next_action: 'Finding implemented and verified in P55-D; audit complete. Live Telegram remains unobserved.'
 
   - id: P55-B
     title: Audit strict-platform draft and capability boundaries
@@ -5294,7 +5294,7 @@ tasks:
       - 'UNKNOWN: live VC.ru editor behavior and publication evidence remain unobserved.'
     review_status: AUDIT_ACCEPTED
     integration_status: VERIFIED
-    next_action: 'Reject editor routes as publication evidence while preserving VC.ru draft_only capability.'
+    next_action: 'Finding implemented and verified in P55-E; audit complete. VC.ru remains draft_only.'
 
   - id: P55-C
     title: Audit HTTP-200 busy retry coverage across LLM providers
@@ -5445,7 +5445,7 @@ tasks:
       - 'UNKNOWN: live Telegraph API envelope and public URL reachability remain unobserved.'
     review_status: AUDIT_ACCEPTED
     integration_status: VERIFIED
-    next_action: 'Require a real string page path and a canonical Telegraph URL whose path exactly matches before reporting posted.'
+    next_action: 'Finding implemented and verified in P55-G; audit complete. Live Telegraph remains unobserved.'
 
   - id: P55-G
     title: Bind Telegraph public URL to returned page path
@@ -5609,7 +5609,7 @@ tasks:
       - 'CI_VERIFIED: run 50998315469 at e96324a succeeded on Linux (5562 passed/15 skipped/4 xfailed/377.60s) and Windows (5562 passed/15 skipped/4 xfailed/1018.67s); both offline smokes and Windows packaging passed. Artifact 17522447780.'
     review_status: COORDINATOR_ACCEPTED
     integration_status: VERIFIED
-    next_action: 'Baseline CI verified; later changes need new regression and CI.'
+    next_action: 'Current product 9116940 passed Linux/Windows CI 51221811562, both smokes and Windows packaging. No repeat implementation required.'
 
   - id: P57-B
     title: Recheck destination switch immediately before scheduled crosspost delivery
@@ -5653,7 +5653,7 @@ tasks:
       - 'TEST_VERIFIED: fresh frozen regression after both claim-fencing review fixes: 5559 passed/0 failed/33 skipped/4 xfailed/2 warnings/888.20s; preflight passed (compileall, Node syntax, queue 136/0, secret scan with only ignored .env findings, diff-check).'
     review_status: COORDINATOR_ACCEPTED
     integration_status: INTEGRATED
-    next_action: 'Accepted offline; full regression and preflight pass. Commit/push wave and inspect fresh CI.'
+    next_action: 'Delivered in 9116940; full QA1, Linux/Windows CI 51221811562 and UI QA 51221854416 passed. No code work remains; live evidence stays operator-controlled.'
 
   - id: P58-B
     title: Verify the accepted release candidate in an offline browser
@@ -5663,7 +5663,7 @@ tasks:
       and prepare the reviewed P57-B/C/D and P58-A candidate for delivery.
     priority: high
     category: reliability
-    status: INTEGRATED
+    status: VERIFIED
     owner_role: Orchestrator / Tech Lead
     owner_agent: coordinator
     base_sha: e96324ad5c2960225c8252bbf42b6d53992444cf
@@ -5697,19 +5697,21 @@ tasks:
     retry_count: 0
     attempt_limit: 1
     started_at: '2026-12-23T01:17:04+03:00'
-    updated_at: '2026-12-23T04:22:00+03:00'
-    completed_at: '2026-12-23T04:22:00+03:00'
+    updated_at: '2026-12-23T05:01:00+03:00'
+    completed_at: '2026-12-23T05:01:00+03:00'
     evidence:
       - 'TEST_VERIFIED: preserved candidate full suite 5698 passed/37 skipped/4 xfailed/0 failed/717.70s, native exit 0, frozen 526-entry manifest. New browser runtime verification pending.'
       - 'TEST_VERIFIED: Chromium installed; initial browser RED 6 failed/13 passed/90.50s, fixed only visual test synchronization/context mocks without weakening assertions. Final browser 19 passed/0 failed/78.02s; UI contracts 80 passed/13.39s; desktop/auth/build identity 93 passed/11.69s. Fresh frozen full QA1 with TGFARM_VISUAL_QA=1: 5717 passed/18 skipped/4 xfailed/0 failed/2 warnings/780.80s, native exit 0, unchanged 526-entry manifest. Evidence: .zwork/p58b-full-20261223-012654/.'
       - 'TEST_VERIFIED: isolated ops/chain/source-measure seam 63 passed/4 xfailed/0 failed/6.68s. TempDB chain terminal held, outbound 0, post_stats 0, learning_memory 0; live evidence unchanged.'
       - 'CODE_VERIFIED: independent final visual-test review ACCEPT on SHA256 068DD3E0ADB825290DCCC763549BE0A550C76D631B56243E2A22EFCC45521554; no weakened assertions or masked product defect. Reviewer verified full logs/native exit, 526/526 unchanged entries and current source drift 0. Compileall, Node syntax, secret scan and diff-check passed; queue 138/0.'
+      - 'CI_VERIFIED: delivered code SHA 91169401f89bfda14492852537783420a0613b86; UI Visual QA 51221854416 succeeded with 19 passed/47.77s, screenshots artifact 17615799802. CI 51221811562 overall success: Linux 5716 passed/19 skipped/4 xfailed/0 failed/356.25s; Windows 5716 passed/19 skipped/4 xfailed/0 failed/1816.76s. Both smokes ok=true/failures=[]/throwaway store. Windows packaging and identity hash-match passed; artifact 17617294850 unexpired/100640076 bytes, downloaded SHA256 619313490dbacad5a31cf0f65036c4955423ecc9f274932a7a9ac6451d6299a3 matches API digest; bundled source_sha 9116940/dirty=false/pyinstaller/v1.2.0. Evidence .zwork/p58b-ci-9116940/.'
+      - 'TEST_VERIFIED: isolated native PyWebView 6.2.1 / edgechromium smoke 8 checks passed/0 failed/3.203s/native 0; hidden inline HTML, exact JS bridge roundtrip, private isolated profile and owned-window shutdown. Evidence .zwork/p58b-native-20261223-042650/. Product-native E2E remains UNKNOWN.'
       - 'UNKNOWN: provider behavior, live autonomy and global worker liveness remain unobserved. No live operation is authorized by this browser check.'
     history:
       - 'Four parallel workers: Kepler owns app.js, UI fence/visual tests and FRONTEND_API_CONTRACT.md; Chandrasekhar reviews the whole diff read-only; Newton audits GitHub CI/release read-only; Schrodinger (01a29fd4-d2a1-78c3-8c81-26d07eb691e7) prepares an operational handoff read-only. Coordinator owns other listed docs, queue and integration. No write-path overlap.'
     review_status: COORDINATOR_ACCEPTED
-    integration_status: INTEGRATED
-    next_action: 'Offline candidate accepted; owner explicitly approved the 24-file commit, push only github/main and CI/UI QA on 2026-12-23. Deliver the accepted staged candidate, inspect both fresh CI jobs and dispatch UI Visual QA on its exact SHA. Preserve operator-only live gates.'
+    integration_status: VERIFIED
+    next_action: 'Release verified on product SHA 9116940: full QA1, Linux/Windows CI, UI QA, both offline smokes and Windows artifact accepted; evidence recorded. No offline work remains. OPS-1/OPS-2/P41-B/P42-B require owner-controlled live actions.'
 
   - id: P57-C
     title: Recheck primary Dzen and VK switches immediately before delivery
@@ -5768,7 +5770,7 @@ tasks:
       - 'UNKNOWN: live provider behavior remains unobserved; the check-then-call window between final local gate and external request remains.'
     review_status: COORDINATOR_ACCEPTED
     integration_status: INTEGRATED
-    next_action: 'Accepted offline; review final complete diff, commit one logical wave, push only to github/main, and inspect fresh Linux/Windows CI.'
+    next_action: 'Reviewed and delivered in 9116940; full QA1, Linux/Windows CI 51221811562 and UI QA 51221854416 passed. No code work remains; live evidence stays operator-controlled.'
 
 
   - id: P57-D
@@ -5855,7 +5857,7 @@ tasks:
       - '2026-12-22: both blockers fixed RED-first; API 206 passed/11.98s and UI 80 passed/19 opt-in visual skipped/11.00s. Coordinator final integrated seam: 655 passed, 4 xfailed, 0 failed, 1 warning in 41.14s. Source/tests are read-only; independent re-review and a new complete frozen full suite remain pending.'
       - '2026-12-22: independent final re-review ACCEPT on API 1258bfaf08b0, S7 8edda316f8ce, UI 0f17823fb731. Independent focused run 169 passed/12.90s; both adapted public-route concurrency probes 2 passed/2.55s; no additional confirmed blocker. New full regression pending.'
       - '2026-12-22: accepted offline after fresh full regression 5698 passed/37 skipped/4 xfailed/0 failed/717.70s, native exit 0 and unchanged 526-entry source manifest. All four agents finished; implementation remains uncommitted. Visual/live evidence remains UNKNOWN.'
-    next_action: 'Offline candidate accepted; P58-B closed Chromium/browser QA with 19 passed and full QA1 with 5717 passed. Owner may review the preserved diff and explicitly request commit/push to github; no automatic live operations.'
+    next_action: 'Delivered in owner-approved product commit 9116940; full QA1, Linux/Windows CI 51221811562, UI QA 51221854416 and Windows artifact 17617294850 verified. Preserve operator-only live gates.'
 
   - id: P58-A
     title: Distinguish fast publication tick from scheduling in the journal
@@ -5899,4 +5901,4 @@ tasks:
       - 'REVIEW_VERIFIED: independent combined P57-B/P58-A consumer seam: 147 passed/4 xfailed/0 failed/8.98s.'
     review_status: COORDINATOR_ACCEPTED
     integration_status: INTEGRATED
-    next_action: 'Accepted offline; full regression and preflight pass. Commit/push wave and inspect fresh CI.'
+    next_action: 'Delivered in 9116940; full QA1, Linux/Windows CI 51221811562 and UI QA 51221854416 passed. No code work remains; live evidence stays operator-controlled.'
