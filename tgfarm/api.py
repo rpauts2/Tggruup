@@ -7,6 +7,7 @@ goes through `io()` so the event loop stays free.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
 from collections.abc import Callable, Mapping
@@ -81,8 +82,17 @@ class RejectRequest(BaseModel):
 
 
 class PublishReconcileRequest(BaseModel):
-    action: Literal["confirm_published", "retry_after_check"]
+    action: Literal[
+        "confirm_published",
+        "confirm_takeover_published",
+        "retry_after_check",
+        "recover_after_restart",
+    ]
     confirm_not_published: bool = False
+    confirm_no_active_worker: bool = False
+    expected_claim_token: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+    expected_updated_at: datetime | None = None
+    expected_context_version: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     publication_url: str | None = Field(default=None, max_length=2048)
 
 
@@ -634,6 +644,10 @@ def _post_view(
         "views": stat.views if stat else 0,
         "metric_provenance": metric_provenance,
         "tg_message_id": row.tg_message_id,
+        "publish_recovery_available": (
+            row.status in {"publish_unknown", "draft", "gated", "scheduled"}
+            and row.publish_claim_token is not None
+        ),
         "edited_at": row.edited_at,
     }
     if detail:
@@ -2349,8 +2363,111 @@ def _blocked_publish_now_ids(public_ids: list[str]) -> list[dict]:
     return blocked
 
 
+def _publish_reconcile_proof(session, row: Post) -> tuple[str, str, tuple[Any, ...]]:
+    """Bind a review to its destination and append-only, non-dry journal state."""
+    channel = session.get(Channel, row.channel_id)
+    destination = {
+        "channel_id": row.channel_id,
+        "platform": channel.platform if channel else None,
+        "username": channel.username if channel else None,
+        "tg_chat_id": channel.tg_chat_id if channel else None,
+    }
+    # Any new real delivery record for this post invalidates an absence review,
+    # including a receipt on another destination. Dry runs provide no evidence.
+    journal_revision = select(func.coalesce(func.max(CrosspostLog.id), 0)).where(
+        CrosspostLog.post_public_id == row.public_id,
+        CrosspostLog.status != JOURNAL_STATUS_DRY_RUN,
+    )
+    watermark = session.execute(journal_revision).scalar_one()
+    canonical = json.dumps(
+        {
+            "post_public_id": row.public_id,
+            "destination": destination,
+            "journal_watermark": watermark,
+        },
+        sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+    )
+    version = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    conditions = (
+        Post.channel_id == destination["channel_id"],
+        journal_revision.scalar_subquery() == watermark,
+        select(Channel.id).where(
+            Channel.id == destination["channel_id"],
+            Channel.platform == destination["platform"],
+            Channel.username == destination["username"],
+            Channel.tg_chat_id == destination["tg_chat_id"],
+        ).exists(),
+    )
+    return version, str(destination["platform"] or "").lower(), conditions
+
+
+def _publish_recovery_context(public_id: str) -> dict:
+    """Return the fenced post's exact claim and row version for operator review."""
+    with session_scope() as session:
+        row = session.execute(
+            select(Post).where(Post.public_id == public_id)
+        ).scalar_one_or_none()
+        if row is None:
+            return {"ok": False, "error": "not_found"}
+        status, claim_token, updated_at = row.status, row.publish_claim_token, row.updated_at
+        if status not in {"publish_unknown", "draft", "gated", "scheduled"}:
+            return {"ok": False, "error": "recovery_unavailable", "status": status}
+        if claim_token is None and status != "publish_unknown":
+            return {"ok": False, "error": "no_active_claim", "status": status}
+        context_version, _platform, _conditions = _publish_reconcile_proof(session, row)
+        return {
+            "ok": True,
+            "status": status,
+            "expected_claim_token": claim_token,
+            "expected_updated_at": updated_at.isoformat() if updated_at else None,
+            "expected_context_version": context_version,
+        }
+
+
+def _schedule_reconcile_retry(
+    session, post_id: int, *, expected_updated_at: datetime | None,
+    proof_conditions: tuple[Any, ...] = (),
+) -> dict:
+    """Schedule a retry only if the exact unknown row checked by the operator remains."""
+    result = session.execute(
+        update(Post)
+        .where(
+            Post.id == post_id,
+            Post.status == "publish_unknown",
+            Post.publish_claim_token.is_(None),
+            Post.updated_at == expected_updated_at,
+            *proof_conditions,
+        )
+        .values(
+            status="scheduled",
+            scheduled_at=datetime.now(UTC),
+            publish_error="manual retry approved after operator checked destination",
+        )
+    )
+    if result.rowcount == 1:
+        return {"ok": True, "status": "scheduled", "detail": "operator checked destination and authorised retry"}
+    current = session.execute(
+        select(Post.status, Post.publish_claim_token, Post.updated_at).where(Post.id == post_id)
+    ).one_or_none()
+    if current is None:
+        return {"ok": False, "error": "not_found"}
+    status, claim_token, updated_at = current
+    if status != "publish_unknown" or updated_at != expected_updated_at:
+        error = "reconcile_state_changed"
+    elif claim_token is not None:
+        error = "attempt_active"
+    else:
+        error = "reconcile_state_changed"
+    return {"ok": False, "error": error, "status": status}
+
+
 def _reconcile_publish_outcome(
     public_id: str, action: str, *, publication_url: str | None = None,
+    confirm_not_published: bool = False,
+    confirm_no_active_worker: bool = False,
+    expected_claim_token: str | None = None,
+    expected_updated_at: datetime | None = None,
+    expected_context_version: str | None = None,
 ) -> dict:
     """Resolve a publish whose remote outcome could not be confirmed.
 
@@ -2363,36 +2480,214 @@ def _reconcile_publish_outcome(
         ).scalar_one_or_none()
         if row is None:
             return {"ok": False, "error": "not_found"}
-        if row.status != "publish_unknown":
+        if action not in {"recover_after_restart", "confirm_takeover_published"} and row.status != "publish_unknown":
             return {"ok": False, "error": "not_unknown", "status": row.status}
+        if action in {"recover_after_restart", "confirm_takeover_published"} and row.status not in {
+            "publish_unknown", "draft", "gated", "scheduled"
+        }:
+            return {"ok": False, "error": "recovery_unavailable", "status": row.status}
 
-        if action == "confirm_published":
+        context_version, platform, proof_conditions = _publish_reconcile_proof(session, row)
+        if expected_context_version is not None and expected_context_version != context_version:
+            return {"ok": False, "error": "reconcile_state_changed", "status": row.status}
+
+        if action in {"confirm_published", "confirm_takeover_published"}:
             from tgfarm.db.models import CrosspostClaim
 
-            channel = session.get(Channel, row.channel_id)
-            platform = str(channel.platform or "").lower() if channel else ""
+            takeover_confirmation = action == "confirm_takeover_published"
+            observed_status = row.status
+            observed_token = row.publish_claim_token
+            if takeover_confirmation:
+                if not confirm_no_active_worker:
+                    return {
+                        "ok": False,
+                        "error": "operator_confirmation_required",
+                        "status": row.status,
+                    }
+                if observed_token is None:
+                    return {"ok": False, "error": "no_active_claim", "status": row.status}
+                if expected_claim_token is None:
+                    return {"ok": False, "error": "attempt_token_required", "status": row.status}
+                if expected_updated_at is None:
+                    return {"ok": False, "error": "attempt_version_required", "status": row.status}
+                if observed_token != expected_claim_token:
+                    return {"ok": False, "error": "claim_changed", "status": row.status}
+                if row.updated_at != expected_updated_at:
+                    return {"ok": False, "error": "reconcile_state_changed", "status": row.status}
+            elif observed_token is not None:
+                # A retained attempt token means a provider task may still finish.
+                # Only the explicit quiescence-confirmed action can resolve it.
+                return {
+                    "ok": False,
+                    "error": "attempt_active",
+                    "status": row.status,
+                }
+
+            reviewed_version = expected_updated_at or row.updated_at
+            if reviewed_version != row.updated_at:
+                return {
+                    "ok": False,
+                    "error": "reconcile_state_changed",
+                    "status": row.status,
+                }
             material, error = _reconciliation_material(session, row, platform, publication_url)
             if error:
                 return {"ok": False, "error": error}
+
+            now = datetime.now(UTC)
+            values = {
+                "status": "published",
+                "published_at": now,
+                "publish_error": None,
+                "publish_claim_token": None,
+                "publish_heartbeat_at": None,
+            }
+            if platform == "telegram":
+                values["tg_message_id"] = int(material["remote_id"])
+            changed = session.execute(
+                update(Post)
+                .where(
+                    Post.id == row.id,
+                    Post.status == observed_status,
+                    Post.publish_claim_token == observed_token,
+                    Post.updated_at == reviewed_version,
+                    *proof_conditions,
+                )
+                .values(**values)
+            ).rowcount
+            if changed != 1:
+                current = session.execute(
+                    select(Post.status, Post.publish_claim_token).where(Post.id == row.id)
+                ).one_or_none()
+                current_status, current_token = current if current else (None, None)
+                if takeover_confirmation and current_token != observed_token:
+                    refusal = "claim_changed"
+                elif not takeover_confirmation and current_status == observed_status and current_token is not None:
+                    refusal = "attempt_active"
+                else:
+                    refusal = "reconcile_state_changed"
+                return {
+                    "ok": False,
+                    "error": refusal,
+                    "status": current_status,
+                }
+            row.status = "published"
+            row.published_at = now
+            row.publish_error = None
+            row.publish_claim_token = None
+            row.publish_heartbeat_at = None
+            if platform == "telegram":
+                row.tg_message_id = int(material["remote_id"])
             session.add(CrosspostLog(
                 post_public_id=public_id, platform=platform, status=JOURNAL_STATUS_POSTED,
                 remote_id=material["remote_id"], url=material["url"],
-                error="material URL confirmed by operator",
+                error=(
+                    "material URL confirmed by operator after worker quiescence"
+                    if takeover_confirmation
+                    else "material URL confirmed by operator"
+                ),
             ))
             session.query(CrosspostClaim).filter_by(
                 post_public_id=public_id, platform=platform,
             ).delete(synchronize_session=False)
-            if platform == "telegram":
-                row.tg_message_id = int(material["remote_id"])
-            row.status = "published"
-            row.published_at = datetime.now(UTC)
-            row.publish_error = None
-            detail = "operator confirmed post exists on destination"
+            detail = (
+                "operator confirmed post exists on destination after worker quiescence"
+                if takeover_confirmation
+                else "operator confirmed post exists on destination"
+            )
+        elif action == "recover_after_restart":
+            if not confirm_not_published or not confirm_no_active_worker:
+                return {
+                    "ok": False,
+                    "error": "operator_confirmation_required",
+                    "status": row.status,
+                }
+            if row.publish_claim_token is None:
+                return {
+                    "ok": False,
+                    "error": "no_active_claim",
+                    "status": row.status,
+                }
+            if expected_claim_token is None:
+                return {
+                    "ok": False,
+                    "error": "attempt_token_required",
+                    "status": row.status,
+                }
+            if expected_updated_at is None:
+                return {
+                    "ok": False,
+                    "error": "attempt_version_required",
+                    "status": row.status,
+                }
+            if row.publish_claim_token != expected_claim_token:
+                return {
+                    "ok": False,
+                    "error": "claim_changed",
+                    "status": row.status,
+                }
+            # A process may have died after the watchdog parked this attempt, so
+            # its done callback can never release the durable fence. Recovery is
+            # deliberately operator-only and keeps the post unknown; the next
+            # retry still requires the normal reconciliation confirmation. Clear
+            # only the token observed in this transaction and never touch a newer
+            # claim that another worker might have installed meanwhile.
+            from tgfarm.s7_publish import STATUS_PUBLISH_UNKNOWN
+
+            observed_token = row.publish_claim_token
+            observed_status = row.status
+            observed_updated_at = row.updated_at
+            if observed_updated_at != expected_updated_at:
+                return {
+                    "ok": False,
+                    "error": "claim_changed",
+                    "status": row.status,
+                }
+            changed = session.execute(
+                update(Post)
+                .where(
+                    Post.id == row.id,
+                    Post.status == observed_status,
+                    Post.publish_claim_token == observed_token,
+                    Post.updated_at == expected_updated_at,
+                    *proof_conditions,
+                )
+                .values(
+                    status=STATUS_PUBLISH_UNKNOWN,
+                    publish_claim_token=None,
+                    publish_heartbeat_at=None,
+                    publish_error=(
+                        "operator recovered a fenced publish claim after verifying "
+                        "the destination and confirming no worker is active"
+                    ),
+                )
+            ).rowcount
+            if changed != 1:
+                current = session.execute(
+                    select(Post.status, Post.publish_claim_token, Post.updated_at).where(Post.id == row.id)
+                ).one_or_none()
+                current_status, current_token, current_version = current if current else (None, None, None)
+                return {
+                    "ok": False,
+                    "error": (
+                        "reconcile_state_changed"
+                        if (current_status, current_token, current_version)
+                        == (observed_status, observed_token, expected_updated_at)
+                        else "claim_changed"
+                    ),
+                    "status": current_status,
+                }
+            detail = "operator recovered the fenced claim; publication remains unknown"
         elif action == "retry_after_check":
-            row.status = "scheduled"
-            row.scheduled_at = datetime.now(UTC)
-            row.publish_error = "manual retry approved after operator checked destination"
-            detail = "operator checked destination and authorised retry"
+            retry_result = _schedule_reconcile_retry(
+                session,
+                row.id,
+                expected_updated_at=expected_updated_at or row.updated_at,
+                proof_conditions=proof_conditions,
+            )
+            if not retry_result["ok"]:
+                return retry_result
+            detail = retry_result["detail"]
         else:
             return {"ok": False, "error": "invalid_action"}
 
@@ -6535,14 +6830,49 @@ def create_app(with_scheduler: bool = False) -> FastAPI:
     async def reconcile_publish(
         post_public_id: str, request: PublishReconcileRequest
     ) -> dict:
+        if request.expected_context_version is None:
+            raise HTTPException(400, "context_version_required")
+        if request.action in {"confirm_published", "retry_after_check"} and request.expected_updated_at is None:
+            raise HTTPException(400, "Для сверки передайте версию материала, которую проверил оператор.")
+        if request.action == "confirm_takeover_published" and not request.confirm_no_active_worker:
+            raise HTTPException(400, "Для подтверждения найденного поста подтвердите, что активного worker нет.")
+        if request.action == "confirm_takeover_published" and request.expected_claim_token is None:
+            raise HTTPException(400, "Для подтверждения найденного поста укажите проверенный токен попытки.")
+        if request.action == "confirm_takeover_published" and request.expected_updated_at is None:
+            raise HTTPException(400, "Для подтверждения найденного поста передайте проверенную версию попытки.")
         if request.action == "retry_after_check" and not request.confirm_not_published:
             raise HTTPException(
                 400,
                 "Для повтора нужно подтвердить, что вы проверили площадку и поста там нет.",
             )
+        if request.action == "recover_after_restart" and not request.confirm_not_published:
+            raise HTTPException(
+                400,
+                "Для восстановления нужно подтвердить, что вы проверили площадку и поста там нет.",
+            )
+        if request.action == "recover_after_restart" and not request.confirm_no_active_worker:
+            raise HTTPException(
+                400,
+                "Для восстановления после перезапуска нужно подтвердить, что активного worker нет.",
+            )
+        if request.action == "recover_after_restart" and request.expected_claim_token is None:
+            raise HTTPException(
+                400,
+                "Для восстановления укажите токен попытки, который вы проверили.",
+            )
+        if request.action == "recover_after_restart" and request.expected_updated_at is None:
+            raise HTTPException(
+                400,
+                "Для восстановления загрузите текущую версию проверенной попытки.",
+            )
         result = await io(
             _reconcile_publish_outcome, post_public_id, request.action,
             publication_url=request.publication_url,
+            confirm_not_published=request.confirm_not_published,
+            confirm_no_active_worker=request.confirm_no_active_worker,
+            expected_claim_token=request.expected_claim_token,
+            expected_updated_at=request.expected_updated_at,
+            expected_context_version=request.expected_context_version,
         )
         if result.get("error") == "not_found":
             raise HTTPException(404, "post not found")
@@ -6551,9 +6881,30 @@ def create_app(with_scheduler: bool = False) -> FastAPI:
                 409,
                 detail=f"Пост не ожидает сверки (текущий статус: {result.get('status')})",
             )
+        if result.get("error") == "attempt_active":
+            raise HTTPException(
+                409,
+                "Предыдущая попытка публикации ещё может выполняться. Дождитесь завершения worker, затем повторите сверку.",
+            )
+        if result.get("error") in {
+            "claim_changed",
+            "no_active_claim",
+            "reconcile_state_changed",
+            "recovery_unavailable",
+        }:
+            raise HTTPException(409, result["error"])
         if not result.get("ok"):
             raise HTTPException(400, result.get("error", "reconcile failed"))
         _operator("publish-reconcile", post_public_id, result["detail"])
+        return result
+
+    @app.get("/api/posts/{post_public_id}/publish-recovery")
+    async def publish_recovery_context(post_public_id: str) -> dict:
+        result = await io(_publish_recovery_context, post_public_id)
+        if result.get("error") == "not_found":
+            raise HTTPException(404, "post not found")
+        if not result.get("ok"):
+            raise HTTPException(409, result.get("error", "recovery unavailable"))
         return result
 
     @app.post("/api/posts/reject")

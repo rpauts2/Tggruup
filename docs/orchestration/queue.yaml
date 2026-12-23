@@ -5575,7 +5575,7 @@ tasks:
       did not run. Raise the job budget and verify a complete remote run.
     priority: high
     category: reliability
-    status: RUNNING
+    status: VERIFIED
     owner_role: CI Reliability Engineer
     owner_agent: coordinator
     base_sha: 898c3c12296ac55052e81e88565fc34483913648
@@ -5602,13 +5602,14 @@ tasks:
     retry_count: 0
     attempt_limit: 2
     started_at: '2026-12-22T09:41:05+03:00'
-    updated_at: '2026-12-22T09:41:05+03:00'
-    completed_at: null
+    updated_at: '2026-12-22T07:49:40+00:00'
+    completed_at: '2026-12-22T07:49:40+00:00'
     evidence:
       - 'OBSERVED: run 50985628285 Windows job reached timeout at 91% pytest progress; no failing assertion was reported.'
-    review_status: SELF_CHECKED_BY_COORDINATOR
-    integration_status: RUNNING
-    next_action: 'Validate the workflow diff and inspect a fresh remote CI run.'
+      - 'CI_VERIFIED: run 50998315469 at e96324a succeeded on Linux (5562 passed/15 skipped/4 xfailed/377.60s) and Windows (5562 passed/15 skipped/4 xfailed/1018.67s); both offline smokes and Windows packaging passed. Artifact 17522447780.'
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: VERIFIED
+    next_action: 'Baseline CI verified; later changes need new regression and CI.'
 
   - id: P57-B
     title: Recheck destination switch immediately before scheduled crosspost delivery
@@ -5618,9 +5619,9 @@ tasks:
       preparation must not receive the post.
     priority: high
     category: reliability
-    status: RUNNING
+    status: INTEGRATED
     owner_role: Integrations Engineer
-    owner_agent: /root/next_queue_candidate
+    owner_agent: coordinator
     base_sha: 898c3c12296ac55052e81e88565fc34483913648
     worktree: .
     branch: main
@@ -5642,11 +5643,260 @@ tasks:
     retry_count: 0
     attempt_limit: 1
     started_at: '2026-12-22T09:42:00+03:00'
-    updated_at: '2026-12-22T09:42:00+03:00'
-    completed_at: null
+    updated_at: '2026-12-22T10:01:29+03:00'
+    completed_at: '2026-12-22T10:01:29+03:00'
     evidence:
       - 'CODE_VERIFIED: audit found an entry switch check and durable claim before awaited preparation, but no final switch recheck before adapter delivery.'
-    review_status: PENDING
-    integration_status: RUNNING
-    next_action: 'Read the full scheduler crosspost implementation and assigned tests, then add a failing pre-send switch-race test before code.'
+      - 'TEST_VERIFIED: RED 1 failed/4 deselected/2.02s; focused 5 passed/0 failed/2.81s; skipped/deadline consumer seam 30 passed/0 failed/3.94s; coordinator independently reran both GREEN commands.'
+      - 'REVIEW_VERIFIED: independent read-only review found no blocker in the pre-send gate, durable skipped journal, or zero-adapter-call race test.'
+      - 'TEST_VERIFIED: frozen full suite after P57-B/C and P58-A: 5548 passed/0 failed/33 skipped/4 xfailed/2 warnings/2715.03s.'
+      - 'TEST_VERIFIED: fresh frozen regression after both claim-fencing review fixes: 5559 passed/0 failed/33 skipped/4 xfailed/2 warnings/888.20s; preflight passed (compileall, Node syntax, queue 136/0, secret scan with only ignored .env findings, diff-check).'
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: INTEGRATED
+    next_action: 'Accepted offline; full regression and preflight pass. Commit/push wave and inspect fresh CI.'
 
+  - id: P58-B
+    title: Verify the accepted release candidate in an offline browser
+    description: >-
+      Install the missing Playwright Chromium runtime, execute the existing
+      dashboard browser suite on mocked APIs, fix only reproduced defects,
+      and prepare the reviewed P57-B/C/D and P58-A candidate for delivery.
+    priority: high
+    category: reliability
+    status: INTEGRATED
+    owner_role: Orchestrator / Tech Lead
+    owner_agent: coordinator
+    base_sha: e96324ad5c2960225c8252bbf42b6d53992444cf
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/ui/app.js
+      - tests/test_ui_publish_review_fence.py
+      - tests/ui_visual/test_dashboard_visual.py
+      - docs/FRONTEND_API_CONTRACT.md
+      - docs/READINESS_MATRIX.md
+      - docs/WORKPLAN_20261222.md
+      - docs/CONTINUATION_STATE.md
+      - docs/orchestration/queue.yaml
+    depends_on: [P57-D, P58-A]
+    blocked_by: []
+    p_refs: []
+    acceptance: >-
+      Execute all existing opt-in dashboard browser tests against isolated
+      static assets and mocked APIs. Preserve operator confirmation, exact
+      reviewed context, unknown-no-replay and retained claim fencing. Do not
+      touch a live dashboard, production database, credentials or services.
+      Any behavior fix requires RED then GREEN and a new frozen full suite;
+      an unchanged source snapshot preserves existing full-suite evidence.
+      Record final diff review, browser evidence and precise remaining
+      operator-controlled deployment steps before delivery.
+    test_commands:
+      - 'NO_PROXY= no_proxy= TGFARM_VISUAL_QA=1 .venv/Scripts/python.exe -m pytest -q tests/ui_visual/test_dashboard_visual.py'
+      - 'NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_ui_publish_review_fence.py tests/test_ui_unresolved_worklist.py tests/test_ui_pipeline_contracts.py'
+      - 'NO_PROXY= no_proxy= .venv/Scripts/python.exe tools/queue_check.py'
+    retry_count: 0
+    attempt_limit: 1
+    started_at: '2026-12-23T01:17:04+03:00'
+    updated_at: '2026-12-23T04:22:00+03:00'
+    completed_at: '2026-12-23T04:22:00+03:00'
+    evidence:
+      - 'TEST_VERIFIED: preserved candidate full suite 5698 passed/37 skipped/4 xfailed/0 failed/717.70s, native exit 0, frozen 526-entry manifest. New browser runtime verification pending.'
+      - 'TEST_VERIFIED: Chromium installed; initial browser RED 6 failed/13 passed/90.50s, fixed only visual test synchronization/context mocks without weakening assertions. Final browser 19 passed/0 failed/78.02s; UI contracts 80 passed/13.39s; desktop/auth/build identity 93 passed/11.69s. Fresh frozen full QA1 with TGFARM_VISUAL_QA=1: 5717 passed/18 skipped/4 xfailed/0 failed/2 warnings/780.80s, native exit 0, unchanged 526-entry manifest. Evidence: .zwork/p58b-full-20261223-012654/.'
+      - 'TEST_VERIFIED: isolated ops/chain/source-measure seam 63 passed/4 xfailed/0 failed/6.68s. TempDB chain terminal held, outbound 0, post_stats 0, learning_memory 0; live evidence unchanged.'
+      - 'CODE_VERIFIED: independent final visual-test review ACCEPT on SHA256 068DD3E0ADB825290DCCC763549BE0A550C76D631B56243E2A22EFCC45521554; no weakened assertions or masked product defect. Reviewer verified full logs/native exit, 526/526 unchanged entries and current source drift 0. Compileall, Node syntax, secret scan and diff-check passed; queue 138/0.'
+      - 'UNKNOWN: provider behavior, live autonomy and global worker liveness remain unobserved. No live operation is authorized by this browser check.'
+    history:
+      - 'Four parallel workers: Kepler owns app.js, UI fence/visual tests and FRONTEND_API_CONTRACT.md; Chandrasekhar reviews the whole diff read-only; Newton audits GitHub CI/release read-only; Schrodinger (01a29fd4-d2a1-78c3-8c81-26d07eb691e7) prepares an operational handoff read-only. Coordinator owns other listed docs, queue and integration. No write-path overlap.'
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: INTEGRATED
+    next_action: 'Offline candidate accepted; owner explicitly approved the 24-file commit, push only github/main and CI/UI QA on 2026-12-23. Deliver the accepted staged candidate, inspect both fresh CI jobs and dispatch UI Visual QA on its exact SHA. Preserve operator-only live gates.'
+
+  - id: P57-C
+    title: Recheck primary Dzen and VK switches immediately before delivery
+    description: >-
+      Primary publish_post checks a destination before claiming, then awaits
+      Dzen cover generation or VK image lookup before invoking the publisher.
+      A switch disabled during preparation must prevent the external side effect.
+    priority: high
+    category: reliability
+    status: INTEGRATED
+    owner_role: Integrations Engineer
+    owner_agent: coordinator
+    base_sha: e96324ad5c2960225c8252bbf42b6d53992444cf
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/s7_publish/__init__.py
+      - tgfarm/db/models.py
+      - tests/test_primary_publish_switch_race.py
+      - tests/test_publish_claim_review_regressions.py
+      - tests/test_publish_heartbeat.py
+      - tests/test_publishing_state_machine.py
+      - tests/test_publish_timeout.py
+      - tests/test_publish_gate_matrix.py
+      - tests/test_w26tg_message_id.py
+      - tests/test_bootstrap_partial_schema.py
+    depends_on: []
+    blocked_by: []
+    p_refs: []
+    acceptance: >-
+      Add RED-first Dzen and VK race coverage for final awaited preparation and
+      handle Dzen skipped/claim-lost helper results before evidence validation.
+      Preserve a same-token Telegram partial receipt when watchdog has parked the
+      attempt as publish_unknown, while proving a different token cannot mutate
+      that row. Preserve durable claim, dry-run, timeout and unknown-no-replay.
+      Verify the primary publish consumer seam using offline fixtures only.
+    test_commands:
+      - 'NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_publish_claim_review_regressions.py'
+      - 'NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_primary_publish_switch_race.py'
+      - 'NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_publish_claim_review_regressions.py tests/test_primary_publish_switch_race.py tests/test_publish_timeout.py tests/test_publish_heartbeat.py tests/test_publishing_state_machine.py'
+    retry_count: 0
+    attempt_limit: 1
+    started_at: '2026-12-22T10:01:29+03:00'
+    updated_at: '2026-12-22T15:20:05+03:00'
+    completed_at: '2026-12-22T15:20:05+03:00'
+    evidence:
+      - 'CODE_VERIFIED: read-only audit traced /api/posts/publish -> s7_publish.publish_due -> publish_post; Dzen awaits _ensure_cover_for_post, and VK awaits _primary_vk_image inside _publish_vk before invoking the publisher, with no final switch check.'
+      - 'TEST_VERIFIED: RED 2 failed before final switch checks; GREEN primary/crosspost consumer seam 245 passed/0 failed/1 warning/14.29s. Conditional publishing-to-scheduled release preserves newer unknown state; no provider call on disabled destination.'
+      - 'TEST_VERIFIED: frozen full suite after P57-B/C and P58-A: 5548 passed/0 failed/33 skipped/4 xfailed/2 warnings/2715.03s.'
+      - 'REVIEW_BLOCKED: integrated claim-fencing review found Dzen helper skip/lost-claim results were not handled by _publish_one, and a same-token Telegram partial receipt was lost after watchdog publish_unknown; the frozen suite above predates these fixes.'
+      - 'TEST_VERIFIED: RED review regressions: 2 failed/2 passed/16.01s; failures reproduce the two review blockers, while lost-claim and replacement-token controls passed.'
+      - 'TEST_VERIFIED: focused post-fix consumer seam: 214 passed/0 failed/38.57s.'
+      - 'TEST_VERIFIED: expanded combined publishing/consumer seam: 408 passed/0 failed.'
+      - 'TEST_VERIFIED: fresh frozen full suite after all P57-C fixes: 5559 passed/0 failed/33 skipped/4 xfailed/2 warnings/888.20s; preflight passed (compileall, Node syntax, queue 136/0, secret scan with only ignored .env findings, diff-check).'
+      - 'REVIEW_VERIFIED: independent final review ACCEPT; focused regression rerun: 14 passed/0 failed/2.18s. Dzen publisher seam was exercised and late receipt fencing was verified.'
+      - 'UNKNOWN: live provider behavior remains unobserved; the check-then-call window between final local gate and external request remains.'
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: INTEGRATED
+    next_action: 'Accepted offline; review final complete diff, commit one logical wave, push only to github/main, and inspect fresh Linux/Windows CI.'
+
+
+  - id: P57-D
+    title: Fence unknown publish reconciliation against an active attempt
+    description: >-
+      A watchdog can park a publish as publish_unknown while the exact provider
+      coroutine is still active. Manual retry or confirm_published must not
+      resolve the row while that attempt can still send externally. Preserve the
+      claim as a fence until its provider task ends; make retry and confirmation
+      transitions conditional on the same unknown row with no active claim.
+    priority: critical
+    category: reliability
+    status: INTEGRATED
+    owner_role: Orchestrator / Tech Lead
+    owner_agent: coordinator
+    base_sha: e96324ad5c2960225c8252bbf42b6d53992444cf
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/api.py
+      - tgfarm/ui/app.js
+      - docs/FRONTEND_API_CONTRACT.md
+      - tgfarm/s7_publish/__init__.py
+      - tests/test_publish_claim_review_regressions.py
+      - tests/test_primary_publish_switch_race.py
+      - tests/test_publish_timeout.py
+      - tests/test_pipeline.py
+      - tests/test_reconcile_material_proof.py
+      - tests/test_ui_publish_review_fence.py
+      - tests/ui_visual/test_dashboard_visual.py
+      - docs/orchestration/queue.yaml
+      - docs/WORKPLAN_20261222.md
+      - docs/CONTINUATION_STATE.md
+    depends_on: [P57-C]
+    blocked_by: []
+    p_refs: []
+    acceptance: >-
+      RED-first tests prove watchdog -> retry_after_check refuses while the
+      exact prior provider task is active, a second _claim_post cannot replace
+      its token, and same-token late ambiguous failure/cancellation preserve
+      publish_unknown and Telegram receipt evidence. Once the provider task is
+      actually done, exact-token cleanup permits a fresh operator-authorized
+      retry. A detached task that ignores cancellation retains the fence until
+      its done callback runs. Restart recovery requires destination and
+      no-active-worker attestations, is bound to the exact reviewed claim token,
+      reviewed updated_at and proof context version. It parks eligible
+      publish_unknown, draft, gated or scheduled rows as publish_unknown without
+      sending, so a separate operator-authorized retry is still required.
+      Exact-token cleanup must refresh the locked
+      ORM row before deciding whether to release its fence. The token is exposed only by
+      an authenticated, post-scoped recovery read and the UI does not expose it
+      in ordinary post projections. confirm_published also refuses while any
+      claim remains and uses a conditional update to close only publish_unknown
+      with no claim; it must not append publication evidence on refusal. Verify
+      the authenticated route returns a conflict and the UI displays a clear
+      explanation. Explicit confirm_takeover_published requires the reviewed
+      token/version/proof context, valid material proof and no-active-worker attestation.
+      Ordinary drawer/board confirmation and retry read the version before
+      operator confirmation and stop before confirmation/POST if a claim remains.
+      Never clear or mutate a replacement token.
+    test_commands:
+      - 'NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_publish_claim_review_regressions.py tests/test_publish_timeout.py'
+      - 'NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_pipeline.py -k reconcile_publish_outcomes'
+      - 'NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_publish_claim_review_regressions.py tests/test_publish_timeout.py tests/test_publish_heartbeat.py tests/test_publishing_state_machine.py tests/test_pipeline.py'
+      - 'NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_ui_unresolved_worklist.py tests/test_ui_pipeline_contracts.py'
+      - 'NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_ui_publish_review_fence.py tests/test_reconcile_material_proof.py'
+      - 'NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_publish_claim_review_regressions.py tests/test_primary_publish_switch_race.py tests/test_publish_timeout.py tests/test_publish_heartbeat.py tests/test_publishing_state_machine.py tests/test_publish_gate_matrix.py tests/test_w26tg_message_id.py tests/test_bootstrap_partial_schema.py tests/test_crosspost_delivery_budget.py tests/test_crosspost_skipped.py tests/test_crosspost_publish_deadline.py tests/test_pipeline.py tests/test_w19a_chain_report.py tests/test_autonomy_chain_offline.py'
+    retry_count: 0
+    attempt_limit: 1
+    started_at: '2026-12-22T12:50:00+03:00'
+    updated_at: '2026-12-22T21:55:13+03:00'
+    completed_at: '2026-12-22T21:55:13+03:00'
+    evidence:
+      - 'CODE_VERIFIED: primary claims and late cleanup use exact attempt tokens and refreshed locked ORM state; timeout-grace cancellation tracks live provider tasks and late Telegram receipts. All public reconciliation actions bind reviewed row/token and proof-context versions with atomic journal/destination predicates. Recovery parks eligible rows as publish_unknown; retry remains a separate operator action. Ordinary drawer/board actions refuse retained tokens before confirmation or POST.'
+      - 'TEST_VERIFIED: final coordinator consumer seam 655 passed/4 xfailed/0 failed/1 warning/41.14s. Fresh frozen full suite 5698 passed/37 skipped/4 xfailed/0 failed/2 warnings/717.70s; native exit 0; all 526 source/test/tool/config manifest entries unchanged. Log, pytest.exit and before/after manifests: .zwork/p57d-final-20261222-214152/. Compileall, Node syntax, queue 137/0, secret scan (only two ignored .env paths), and diff-check passed.'
+      - 'REVIEW_VERIFIED: independent final ACCEPT on API 1258bfaf08b0, publisher 8edda316f8ce, UI 0f17823fb731; focused run 169 passed/12.90s and both adapted public-route replay probes 2 passed/2.55s. Earlier REQUEST_CHANGES blockers are closed RED-first.'
+      - 'UNKNOWN: worker-quiescence attestation is not global liveness proof; live/provider-side processing and deployed multi-process behavior remain unobserved. Browser visual selection could not launch Chromium (5 failed before page open); the unchanged opt-in gate skipped 19 visual cases. No live calls, production DB writes or service restarts.'
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: INTEGRATED
+    history:
+      - '2026-12-22: recovered coordinator ownership after interrupted session; four live agents launched. Publisher Chandrasekhar (01a29ef8-2491-7be2-830a-a304aed67dc8) exclusively owns s7_publish/__init__.py, test_publish_timeout.py, test_primary_publish_switch_race.py; API Godel (01a29ef8-275f-71d3-ae1f-0fcd5e22d675) exclusively owns api.py, test_publish_claim_review_regressions.py, test_reconcile_material_proof.py; frontend Kepler (01a29ef8-23a5-70b2-9922-f582dbd3e412) exclusively owns ui/app.js, test_ui_publish_review_fence.py, ui_visual/test_dashboard_visual.py, FRONTEND_API_CONTRACT.md. Newton (01a29ef8-2580-7a51-a3b3-68eab1c780fe) is read-only independent reviewer. Coordinator owns queue/workplan/checkpoint and final integration/checks; no implementation-path overlap.'
+      - '2026-12-22: all three implementation workers handed off READ-ONLY. Coordinator combined final consumer seam: 596 passed, 4 xfailed, 0 failed, 1 warning in 41.33s. Compileall, Node syntax and diff-check passed. Browser visual checks could not launch (missing Chromium); browser behavior remains UNKNOWN. Fresh frozen full suite and independent final review pending.'
+      - '2026-12-22: independent review REQUEST_CHANGES confirmed a stale retry after a late journal receipt and automatic scheduled reclaim immediately after recovery. API/frontend owners resumed their same exclusive paths; publisher remains read-only. Contract revised: opaque expected_context_version binds journal/destination review, and operator recovery parks eligible rows as publish_unknown before a separate retry. The coordinator full run was interrupted at 15 percent and is not acceptance.'
+      - '2026-12-22: both blockers fixed RED-first; API 206 passed/11.98s and UI 80 passed/19 opt-in visual skipped/11.00s. Coordinator final integrated seam: 655 passed, 4 xfailed, 0 failed, 1 warning in 41.14s. Source/tests are read-only; independent re-review and a new complete frozen full suite remain pending.'
+      - '2026-12-22: independent final re-review ACCEPT on API 1258bfaf08b0, S7 8edda316f8ce, UI 0f17823fb731. Independent focused run 169 passed/12.90s; both adapted public-route concurrency probes 2 passed/2.55s; no additional confirmed blocker. New full regression pending.'
+      - '2026-12-22: accepted offline after fresh full regression 5698 passed/37 skipped/4 xfailed/0 failed/717.70s, native exit 0 and unchanged 526-entry source manifest. All four agents finished; implementation remains uncommitted. Visual/live evidence remains UNKNOWN.'
+    next_action: 'Offline candidate accepted; P58-B closed Chromium/browser QA with 19 passed and full QA1 with 5717 passed. Owner may review the preserved diff and explicitly request commit/push to github; no automatic live operations.'
+
+  - id: P58-A
+    title: Distinguish fast publication tick from scheduling in the journal
+    description: >-
+      The fast publication tick records s7_publish while the chain reader names
+      delivery decisions s7_publish_due. Rename only the fast tick stage and
+      prove its result and persisted rows retain aggregate decision metadata.
+    priority: medium
+    category: reliability
+    status: INTEGRATED
+    owner_role: Pipeline Engineer
+    owner_agent: coordinator
+    base_sha: e96324ad5c2960225c8252bbf42b6d53992444cf
+    worktree: .
+    branch: main
+    allowed_paths:
+      - tgfarm/pipeline.py
+      - tests/test_pipeline.py
+      - tests/test_w19a_chain_report.py
+    depends_on: [P57-C]
+    blocked_by: []
+    p_refs: []
+    acceptance: >-
+      RED-first tests assert the fast tick returns and persists s7_publish_due,
+      preserves publish_tick aggregate and decision metadata, and invokes only
+      the publisher. Keep full-cycle s7_publish unchanged. Verify chain reader
+      and offline autonomy tests; no live calls or production writes.
+    test_commands:
+      - 'NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_pipeline.py -k publish_tick'
+      - 'NO_PROXY= no_proxy= .venv/Scripts/python.exe -m pytest -q tests/test_pipeline.py tests/test_w19a_chain_report.py tests/test_autonomy_chain_offline.py'
+    retry_count: 0
+    attempt_limit: 1
+    started_at: '2026-12-22T07:49:40+00:00'
+    updated_at: '2026-12-22T07:58:51+00:00'
+    completed_at: '2026-12-22T07:58:51+00:00'
+    evidence:
+      - 'CODE_VERIFIED: fast tick uses s7_publish; chain reader and offline harness use s7_publish_due. Stage scope accepts arbitrary names.'
+      - 'TEST_VERIFIED: RED 1 failed/1 passed/92 deselected/3.55s (missing s7_publish_due); GREEN 2 passed/92 deselected/3.05s. Pipeline, chain-reader and offline autonomy seam: 117 passed/4 xfailed/0 failed/18.42s.'
+      - 'CODE_VERIFIED: independent consumer audit accepted fast-tick key; full-cycle s7_publish and publish_tick aggregate decision remain unchanged. No UI allowlist or fixed LLM budget dependency. Live evidence UNKNOWN.'
+      - 'TEST_VERIFIED: fresh frozen full suite after P57-B/C and P58-A: 5559 passed/0 failed/33 skipped/4 xfailed/2 warnings/888.20s; preflight queue 136/0 and other checks passed.'
+      - 'REVIEW_VERIFIED: independent combined P57-B/P58-A consumer seam: 147 passed/4 xfailed/0 failed/8.98s.'
+    review_status: COORDINATOR_ACCEPTED
+    integration_status: INTEGRATED
+    next_action: 'Accepted offline; full regression and preflight pass. Commit/push wave and inspect fresh CI.'

@@ -414,7 +414,7 @@ def test_a_second_publication_does_not_blank_an_id_the_row_already_carried(
     before = _read(post_id)
     assert before["tg_message_id"] == MEASURABLE_ID, before
 
-    async def _vk_publish(_post_id, _text):
+    async def _vk_publish(_post_id, _text, **_kw):
         return {
             "ok": True,
             "message_id": None,

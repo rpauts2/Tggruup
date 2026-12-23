@@ -2127,7 +2127,7 @@ async def _publish_tick() -> dict:
     result = CycleResult(run_id=run_id)
     started = time.perf_counter()
 
-    stage_value = await _stage(result, "s7_publish", s7_publish.run)
+    stage_value = await _stage(result, "s7_publish_due", s7_publish.run)
     decision = _publish_decision(stage_value)
 
     result.duration_ms = int((time.perf_counter() - started) * 1000)

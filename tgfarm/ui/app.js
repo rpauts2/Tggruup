@@ -5413,10 +5413,11 @@
         <div class="drawer-text"><strong>Результат не подтверждён.</strong> Откройте канал или ленту площадки. Не нажимайте повтор, пока не проверите, появился ли пост.</div>
       </div>
       <div class="drawer-block" style="display:flex;gap:8px;flex-wrap:wrap">
-        <button class="btn btn-primary btn-sm" onclick="tgfarmReconcile('${esc(p.id)}','confirm_published')">Да, пост уже есть</button>
+        <button class="btn btn-primary btn-sm" onclick="tgfarmReconcile('${esc(p.id)}','${p.publish_recovery_available ? "confirm_takeover_published" : "confirm_published"}')">Да, пост уже есть</button>
         <button class="btn btn-ghost btn-sm" onclick="tgfarmReconcile('${esc(p.id)}','retry_after_check')">Проверил: поста нет</button>
-      </div>` : `<div class="drawer-block" style="display:flex;gap:8px;flex-wrap:wrap">
-        ${["scheduled", "gated"].includes(p.status) ? `<button class="btn btn-primary btn-sm" onclick="tgfarmPublish('${esc(p.id)}')">Опубликовать сейчас</button>` : ""}
+        ${p.publish_recovery_available ? `<button class="btn btn-ghost btn-sm" onclick="tgfarmReconcile('${esc(p.id)}','recover_after_restart')">Снять блокировку после перезапуска</button>` : ""}
+      </div>` : `${p.publish_recovery_available ? `<div class="drawer-block" style="display:flex;gap:8px;flex-wrap:wrap"><span class="drawer-text">Есть неизвестная попытка публикации. Проверьте площадку и отсутствие активного worker перед сверкой.</span><button class="btn btn-primary btn-sm" onclick="tgfarmReconcile('${esc(p.id)}','confirm_takeover_published')">Пост найден: подтвердить</button><button class="btn btn-ghost btn-sm" onclick="tgfarmReconcile('${esc(p.id)}','recover_after_restart')">Поста нет: снять блокировку</button></div>` : ""}<div class="drawer-block" style="display:flex;gap:8px;flex-wrap:wrap">
+        ${["scheduled", "gated"].includes(p.status) && !p.publish_recovery_available ? `<button class="btn btn-primary btn-sm" onclick="tgfarmPublish('${esc(p.id)}')">Опубликовать сейчас</button>` : ""}
         ${p.status === "failed" && !p.tg_message_id ? `<button class="btn btn-primary btn-sm" onclick="tgfarmRetryFailed('${esc(p.id)}')">Повторить после исправления</button>` : ""}
         ${["draft", "gated", "scheduled", "rejected", "failed"].includes(p.status) ? `<button class="btn btn-ghost btn-sm" onclick="tgfarmReject('${esc(p.id)}')">Отклонить</button>` : ""}
         <button class="btn btn-ghost btn-sm" onclick="tgfarmCopyText('${esc(p.id)}')">Копировать текст</button>
@@ -6364,6 +6365,11 @@
       material_evidence_required: "Нужна ссылка на материал и сохранённые данные о публикации. Неизвестный результат сохранён.",
       material_identity_conflict: "Ссылка не совпадает с сохранёнными данными публикации. Неизвестный результат сохранён.",
       unsupported_material_proof: "Для этой площадки пока нет проверки связи ссылки с публикацией. Неизвестный результат сохранён.",
+      attempt_active: "Предыдущая попытка ещё может выполняться. Дождитесь завершения worker. Откройте материал для отдельной сверки после перезапуска.",
+      claim_changed: "Блокировка попытки изменилась. Откройте материал заново и повторно проверьте площадку.",
+      reconcile_state_changed: "Материал изменился после проверки. Откройте его заново и повторно проверьте площадку.",
+      no_active_claim: "Блокировка попытки уже снята. Откройте материал заново для сверки текущего состояния.",
+      recovery_unavailable: "Текущее состояние материала не допускает восстановления. Откройте материал заново.",
     };
     return labels[message] || message;
   }
@@ -6404,7 +6410,74 @@
 
   window.tgfarmReconcile = async (id, action) => {
     if (!id) return;
-    const body = { action };
+    if (["recover_after_restart", "confirm_takeover_published"].includes(action)) {
+      try {
+        const recovery = await api(`/api/posts/${encodeURIComponent(id)}/publish-recovery`);
+        const token = recovery.expected_claim_token;
+        const expectedUpdatedAt = recovery.expected_updated_at;
+        const expectedContextVersion = recovery.expected_context_version;
+        if (typeof token !== "string" || !/^[0-9a-f]{32}$/.test(token)
+          || typeof expectedContextVersion !== "string" || !/^[0-9a-f]{64}$/.test(expectedContextVersion)
+          || typeof expectedUpdatedAt !== "string" || !Number.isFinite(Date.parse(expectedUpdatedAt))) {
+          throw new Error("Не удалось получить актуальную версию блокировки публикации.");
+        }
+        const tokenHint = token.slice(0, 8) + "…" + token.slice(-4);
+        if (action === "confirm_takeover_published") {
+          const publication_url = prompt("Ссылка на найденную публикацию:", "");
+          if (publication_url === null || !publication_url.trim()) return;
+          if (!confirm(
+            "Подтвердите, что публикация найдена и активного worker нет. Подтвердить найденный пост для claim "
+            + tokenHint + ` из состояния ${recovery.status} от ${expectedUpdatedAt}? Команда ничего не отправляет.`
+          )) return;
+          await post(`/api/posts/${encodeURIComponent(id)}/reconcile`, {
+            action, publication_url: publication_url.trim(), confirm_no_active_worker: true,
+            expected_claim_token: token, expected_updated_at: expectedUpdatedAt,
+            expected_context_version: expectedContextVersion,
+          });
+          toast("Найденная публикация подтверждена", "ok");
+          closeDrawer();
+          refresh();
+          return;
+        }
+        if (!confirm(
+          "Вручную проверьте, что публикации на площадке нет и активного worker нет. Снять только claim "
+          + tokenHint
+          + ` из состояния ${recovery.status} от ${expectedUpdatedAt}? Материал получит статус «нужна сверка»; повтор разрешается отдельным действием после проверки площадки. Команда ничего не отправляет.`
+        )) return;
+        await post(`/api/posts/${encodeURIComponent(id)}/reconcile`, {
+          action: "recover_after_restart",
+          confirm_not_published: true,
+          confirm_no_active_worker: true,
+          expected_claim_token: token,
+          expected_updated_at: expectedUpdatedAt,
+          expected_context_version: expectedContextVersion,
+        });
+        toast("Блокировка снята. Материал ожидает сверки; повтор разрешается отдельным действием после проверки площадки.", "ok");
+        closeDrawer();
+        refresh();
+      } catch (e) {
+        toast("Не удалось восстановить блокировку: " + reconcileError(e), "err");
+      }
+      return;
+    }
+    let reviewed;
+    try {
+      reviewed = await api(`/api/posts/${encodeURIComponent(id)}/publish-recovery`);
+      if (reviewed.expected_claim_token !== null) throw new Error("attempt_active");
+      if (typeof reviewed.expected_updated_at !== "string"
+        || !Number.isFinite(Date.parse(reviewed.expected_updated_at))
+        || typeof reviewed.expected_context_version !== "string"
+        || !/^[0-9a-f]{64}$/.test(reviewed.expected_context_version)) {
+        throw new Error("Не удалось получить версию материала для сверки.");
+      }
+    } catch (e) {
+      toast("Не удалось загрузить сверку: " + reconcileError(e), "err");
+      return;
+    }
+    const body = {
+      action, expected_updated_at: reviewed.expected_updated_at,
+      expected_context_version: reviewed.expected_context_version,
+    };
     if (action === "confirm_published") {
       if (!confirm("Подтверждаете, что пост уже появился на площадке?")) return;
       const publication_url = prompt("Ссылка на опубликованный материал (оставьте пустым, если она уже сохранена в журнале):", "");
@@ -6836,18 +6909,34 @@
 
   async function runReviewAction(publicId, action) {
     try {
+      let expectedUpdatedAt;
+      let expectedContextVersion;
+      if (["confirm_published", "retry_after_check"].includes(action)) {
+        const reviewed = await api("/api/posts/" + encodeURIComponent(publicId) + "/publish-recovery");
+        if (reviewed.expected_claim_token !== null) throw new Error("attempt_active");
+        expectedUpdatedAt = reviewed.expected_updated_at;
+        expectedContextVersion = reviewed.expected_context_version;
+        if (typeof expectedUpdatedAt !== "string" || !Number.isFinite(Date.parse(expectedUpdatedAt))
+          || typeof expectedContextVersion !== "string" || !/^[0-9a-f]{64}$/.test(expectedContextVersion)) {
+          throw new Error("Не удалось получить версию материала для сверки.");
+        }
+      }
       if (action === "confirm_published") {
         if (!confirm("Подтверждаете, что этот пост уже появился на целевой площадке?")) return;
         const publication_url = prompt("Ссылка на опубликованный материал (оставьте пустым, если она уже сохранена в журнале):", "");
         if (publication_url === null) return;
         await post("/api/posts/" + encodeURIComponent(publicId) + "/reconcile", {
           action: "confirm_published", publication_url: publication_url.trim() || null,
+          expected_updated_at: expectedUpdatedAt,
+          expected_context_version: expectedContextVersion,
         });
       } else if (action === "retry_after_check") {
         if (!confirm("Вы лично проверили целевую площадку и убедились, что этого поста там нет? Только после этой проверки разрешён повтор.")) return;
         await post("/api/posts/" + encodeURIComponent(publicId) + "/reconcile", {
           action: "retry_after_check",
           confirm_not_published: true,
+          expected_updated_at: expectedUpdatedAt,
+          expected_context_version: expectedContextVersion,
         });
       } else if (action === "retry") {
         if (!confirm("Повторить доставку этого материала?")) return;

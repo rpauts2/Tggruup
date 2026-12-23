@@ -320,11 +320,67 @@ def test_reconcile_routes_forward_proof_and_refuse_missing_url():
             "action": "confirm_posted", "publication_url": "https://vk.com/wall-1_17",
         })
         assert response.status_code == 200
+        reviewed = client.get(f"/api/posts/{second}/publish-recovery").json()
         response = client.post(f"/api/posts/{second}/reconcile", json={
             "action": "confirm_published", "publication_url": "https://t.me/proofchannel/17",
+            "expected_updated_at": reviewed["expected_updated_at"],
+            "expected_context_version": reviewed["expected_context_version"],
         })
         assert response.status_code == 200
     assert _state(second)["logs"][-1][3] == "https://t.me/proofchannel/17"
+
+
+@pytest.mark.parametrize("action", ["confirm_published", "confirm_takeover_published"])
+@pytest.mark.parametrize("race", ["new_receipt", "destination_changed"])
+def test_primary_confirmation_refuses_proof_changed_in_another_transaction(
+    action, race, monkeypatch,
+):
+    public_id = _seed(
+        "telegram", primary=True, message_id=17, remote_id="17",
+        username="proofchannel",
+    )
+    token = uuid4().hex if action == "confirm_takeover_published" else None
+    with session_scope() as session:
+        post = session.query(Post).filter_by(public_id=public_id).one()
+        post.publish_claim_token = token
+    reviewed = api._publish_recovery_context(public_id)
+    validate = api._reconciliation_material
+    concurrent_state = {}
+
+    def change_proof_after_validation(session, post, platform, url):
+        material, error = validate(session, post, platform, url)
+        assert error is None
+        # Journal appends and destination synchronization do not update Post.
+        # Use another committed transaction, leaving the review version intact.
+        with session_scope() as writer:
+            if race == "new_receipt":
+                writer.add(CrosspostLog(
+                    post_public_id=public_id, platform="telegram", status="unknown",
+                    remote_id="18", url="https://t.me/proofchannel/18",
+                ))
+            else:
+                channel = writer.get(Channel, public_id)
+                channel.username = "replacementchannel"
+        concurrent_state.update(_state(public_id))
+        return material, error
+
+    monkeypatch.setattr(api, "_reconciliation_material", change_proof_after_validation)
+    result = api._reconcile_publish_outcome(
+        public_id, action, publication_url="https://t.me/proofchannel/17",
+        confirm_no_active_worker=True, expected_claim_token=token,
+        expected_updated_at=datetime.fromisoformat(reviewed["expected_updated_at"]),
+    )
+    assert result == {
+        "ok": False, "error": "reconcile_state_changed", "status": "publish_unknown",
+    }
+    assert _state(public_id) == concurrent_state
+    with session_scope() as session:
+        post = session.query(Post).filter_by(public_id=public_id).one()
+        assert post.publish_claim_token == token
+        assert post.updated_at == datetime.fromisoformat(reviewed["expected_updated_at"])
+        assert session.get(Channel, public_id).username == (
+            "replacementchannel" if race == "destination_changed" else "proofchannel"
+        )
 
 
 def test_all_confirmation_ui_consumers_send_publication_url():

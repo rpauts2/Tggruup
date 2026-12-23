@@ -7,10 +7,13 @@ from tgfarm.db.models import Channel, Post
 from tgfarm.db.session import session_scope
 
 
-def _publishing_post(*, started_at: datetime, heartbeat_at: datetime) -> tuple[int, str]:
+def _publishing_post(
+    *, started_at: datetime, heartbeat_at: datetime
+) -> tuple[int, str, str]:
     suffix = uuid4().hex[:12]
     channel_id = f"heartbeat_{suffix}"
     public_id = f"heartbeatpost{suffix}"
+    claim_token = uuid4().hex
     with session_scope() as session:
         session.add(Channel(id=channel_id, title="Heartbeat test", niche="test", platform="telegram"))
         row = Post(
@@ -19,21 +22,22 @@ def _publishing_post(*, started_at: datetime, heartbeat_at: datetime) -> tuple[i
             status="publishing",
             scheduled_at=started_at,
             publish_heartbeat_at=heartbeat_at,
+            publish_claim_token=claim_token,
             hook="test",
             body="test",
         )
         session.add(row)
         session.flush()
-        return row.id, public_id
+        return row.id, public_id, claim_token
 
 
 def test_publish_heartbeat_refreshes_only_active_publication():
     from tgfarm.s7_publish import _touch_publish_heartbeat
 
     old = datetime.now(UTC) - timedelta(minutes=5)
-    post_id, _ = _publishing_post(started_at=old, heartbeat_at=old)
+    post_id, _, claim_token = _publishing_post(started_at=old, heartbeat_at=old)
 
-    assert _touch_publish_heartbeat(post_id) is True
+    assert _touch_publish_heartbeat(post_id, claim_token) is True
 
     with session_scope() as session:
         row = session.get(Post, post_id)
@@ -46,14 +50,14 @@ def test_publish_heartbeat_refreshes_only_active_publication():
 
         row.status = "publish_unknown"
 
-    assert _touch_publish_heartbeat(post_id) is False
+    assert _touch_publish_heartbeat(post_id, claim_token) is False
 
 
 def test_stuck_detector_uses_heartbeat_instead_of_old_start_time():
     from tgfarm.s7_publish import _requeue_stuck
 
     now = datetime.now(UTC)
-    post_id, _ = _publishing_post(
+    post_id, _, _claim_token = _publishing_post(
         started_at=now - timedelta(hours=1),
         heartbeat_at=now - timedelta(seconds=5),
     )

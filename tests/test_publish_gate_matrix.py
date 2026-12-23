@@ -317,7 +317,7 @@ def _install_world(cell: Cell, monkeypatch) -> list[str]:
             "url": f"https://dzen.ru/a/{remote_id}",
         }
 
-    async def _vk_publish(post_id, _text):
+    async def _vk_publish(post_id, _text, **_kw):
         calls.append("vk")
         if not settings.live:
             return {"ok": True, "message_id": None, "remote_id": f"dry-vk-{post_id}"}

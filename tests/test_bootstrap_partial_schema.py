@@ -73,7 +73,9 @@ def test_a_database_without_the_sources_table_boots(tmp_path):
 
     assert "post_format" not in _columns(engine, "posts")
     assert apply_additive_migrations(engine) > 0
-    assert {"post_format", "generation_provider"} <= _columns(engine, "posts")
+    assert {"post_format", "generation_provider", "publish_claim_token"} <= _columns(
+        engine, "posts"
+    )
 
 
 def test_a_seeded_default_reaches_the_rows_written_before_the_column(tmp_path):
@@ -93,10 +95,10 @@ def test_a_seeded_default_reaches_the_rows_written_before_the_column(tmp_path):
 
     with engine.begin() as connection:
         row = connection.execute(
-            text("SELECT post_format, generation_provider, attempts, char_len FROM posts "
+            text("SELECT post_format, generation_provider, attempts, char_len, publish_claim_token FROM posts "
                  "WHERE public_id = 'p-1'")
         ).one()
-    assert row == ("news", "offline", 0, 0)
+    assert row == ("news", "offline", 0, 0, None)
 
 
 def test_the_boot_never_overwrites_a_column_it_did_not_add(tmp_path):

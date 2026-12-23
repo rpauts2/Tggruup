@@ -440,7 +440,7 @@ def _drive_publish(
             "url": f"https://dzen.ru/a/{remote_id}",
         }
 
-    async def vk_publish(post_id_arg, _text):
+    async def vk_publish(post_id_arg, _text, **_kw):
         calls.append("vk")
         observed()
         return {

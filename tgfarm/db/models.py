@@ -207,6 +207,9 @@ class Post(Base):
     # stuck detector uses this heartbeat so slow but live uploads are not
     # incorrectly marked outcome-unknown just because they exceed the timeout.
     publish_heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Fresh UUID for each atomic S7 claim. Attempts can be reset by an operator
+    # requeue, so they cannot identify which worker owns a publishing row.
+    publish_claim_token: Mapped[str | None] = mapped_column(String(32), nullable=True)
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     tg_message_id: Mapped[int | None] = mapped_column(Integer)
     tg_chat_id: Mapped[int | None] = mapped_column(Integer)

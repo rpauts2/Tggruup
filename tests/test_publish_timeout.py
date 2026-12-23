@@ -16,7 +16,7 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import delete, select
 
-from tgfarm.db.models import Channel, Post, PostStat
+from tgfarm.db.models import Channel, CrosspostLog, Post, PostStat
 from tgfarm.db.session import session_scope
 
 
@@ -35,6 +35,15 @@ def _seeded_rows_do_not_survive_their_own_test():
             select(Post.id).where(Post.channel_id.like("deadline_%"))
         ).scalars().all()
         if seeded:
+            public_ids = session.execute(
+                select(Post.public_id).where(Post.id.in_(seeded))
+            ).scalars().all()
+            if public_ids:
+                session.execute(
+                    delete(CrosspostLog).where(
+                        CrosspostLog.post_public_id.in_(public_ids)
+                    )
+                )
             session.execute(delete(PostStat).where(PostStat.post_id.in_(seeded)))
             session.execute(delete(Post).where(Post.id.in_(seeded)))
         session.execute(delete(Channel).where(Channel.id.like("deadline_%")))
@@ -202,6 +211,53 @@ async def test_deadline_stays_unknown_when_adapter_returns_or_raises_while_unwin
 
 
 @pytest.mark.asyncio
+async def test_parent_cancellation_during_timeout_grace_tracks_live_provider(monkeypatch):
+    from tgfarm import s7_publish
+
+    cancellation_seen = asyncio.Event()
+    finish = asyncio.Event()
+    tracked: list[tuple[asyncio.Task, int, str | None]] = []
+    provider_tasks: list[asyncio.Task] = []
+    token = uuid4().hex
+
+    async def stubborn_provider():
+        provider_tasks.append(asyncio.current_task())
+        try:
+            await finish.wait()
+        except asyncio.CancelledError:
+            cancellation_seen.set()
+            await finish.wait()
+
+    def track_provider(task, post_id, claim_token, **_kwargs):
+        tracked.append((task, post_id, claim_token))
+
+    monkeypatch.setattr(s7_publish, "_track_abandoned_publish_task", track_provider)
+    worker = asyncio.create_task(
+        s7_publish._await_publish(
+            stubborn_provider(),
+            timeout_s=0.01,
+            cancel_grace_s=10,
+            platform="telegram",
+            post_id=44,
+            claim_token=token,
+        )
+    )
+    try:
+        await asyncio.wait_for(cancellation_seen.wait(), timeout=1)
+        assert not provider_tasks[0].done()
+        worker.cancel()
+        with pytest.raises(asyncio.CancelledError) as caught:
+            await asyncio.wait_for(worker, timeout=1)
+
+        assert getattr(caught.value, "provider_task_pending", False) is True
+        assert tracked == [(provider_tasks[0], 44, token)]
+        assert not provider_tasks[0].done()
+    finally:
+        finish.set()
+        await asyncio.gather(worker, *provider_tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_timeout_is_recorded_as_ambiguous_not_as_failure(monkeypatch):
     from tgfarm import platforms, s7_publish
 
@@ -209,7 +265,7 @@ async def test_timeout_is_recorded_as_ambiguous_not_as_failure(monkeypatch):
     monkeypatch.setattr(platforms, "is_platform_enabled", lambda _platform: True)
     monkeypatch.setattr(s7_publish, "get_settings", lambda: _settings())
 
-    async def hang(_post_id, _text):
+    async def hang(_post_id, _text, **_kw):
         await asyncio.sleep(60)
 
     monkeypatch.setattr(s7_publish, "_publish_vk", hang)
@@ -225,6 +281,110 @@ async def test_timeout_is_recorded_as_ambiguous_not_as_failure(monkeypatch):
     # Ambiguous: the platform may have accepted the post, so no automatic retry.
     assert row["status"] == "publish_unknown"
     assert "deadline" in row["error"] or "exceeded" in row["error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("takeover_status", ["draft", "gated", "scheduled"])
+@pytest.mark.parametrize("replace_claim", [False, True])
+async def test_detached_cleanup_rechecks_status_after_lock_not_cached_read(
+    monkeypatch, takeover_status, replace_claim
+):
+    from tgfarm import s7_publish
+
+    post_id, public_id = _seed_post("telegram", "Offline stale cleanup body.")
+    token = uuid4().hex
+    current_token = uuid4().hex if replace_claim else token
+    target = -1001234567890
+    with session_scope() as session:
+        row = session.get(Post, post_id)
+        assert row is not None
+        row.status = "publish_unknown"
+        row.publish_claim_token = token
+
+    receipt = s7_publish.TelegramPublishReceipt(
+        message_id=87328, chat_id=target, chat_type="channel",
+        chat_username=None, url="https://t.me/c/1234567890/87328",
+    )
+    lock_attempt = s7_publish._lock_publish_attempt
+    interleavings = []
+
+    def take_over_before_lock(session, locked_post_id, locked_token):
+        # The callback already read publish_unknown into this identity map.
+        cached = session.get(Post, locked_post_id)
+        assert cached.status == "publish_unknown"
+        with session_scope() as writer:
+            current = writer.get(Post, locked_post_id)
+            assert current is not None
+            current.status = takeover_status
+            current.publish_error = "newer concurrent verdict"
+            current.publish_claim_token = current_token
+            current.attempts = 3
+            current.tg_message_id = 87327
+            current.tg_chat_id = target
+        interleavings.append(locked_post_id)
+        return lock_attempt(session, locked_post_id, locked_token)
+
+    monkeypatch.setattr(s7_publish, "_lock_publish_attempt", take_over_before_lock)
+
+    async def completed_provider():
+        return receipt
+
+    provider = asyncio.create_task(completed_provider())
+    await provider
+    await s7_publish._release_publish_claim_after_provider_done(
+        provider, post_id, token, public_id=public_id, telegram_target=target
+    )
+
+    assert interleavings == [post_id]
+    with session_scope() as session:
+        row = session.get(Post, post_id)
+        assert row is not None
+        assert row.status == takeover_status
+        assert row.publish_error == "newer concurrent verdict"
+        assert row.publish_claim_token == current_token
+        assert row.attempts == 3
+        assert row.tg_message_id == (87327 if replace_claim else 87328)
+        assert row.tg_chat_id == target
+        receipts = session.execute(
+            select(CrosspostLog).where(CrosspostLog.post_public_id == public_id)
+        ).scalars().all()
+        if replace_claim:
+            assert receipts == []
+        else:
+            assert len(receipts) == 1
+            assert receipts[0].remote_id == "87328"
+
+
+@pytest.mark.parametrize("lock_name", ["_lock_publish_claim", "_lock_publish_attempt"])
+def test_publish_lock_refreshes_preloaded_row(lock_name):
+    from tgfarm import s7_publish
+
+    post_id, _public_id = _seed_post("telegram", "Offline cached claim body.")
+    token = uuid4().hex
+    with session_scope() as session:
+        row = session.get(Post, post_id)
+        assert row is not None
+        row.status = "publish_unknown"
+        row.publish_claim_token = token
+
+    with session_scope() as session:
+        cached = session.get(Post, post_id)
+        assert cached is not None
+        assert cached.status == "publish_unknown"
+        with session_scope() as writer:
+            current = writer.get(Post, post_id)
+            assert current is not None
+            current.status = "publishing"
+            current.publish_error = "fresh attempt state"
+            current.attempts = 3
+
+        locked = getattr(s7_publish, lock_name)(session, post_id, token)
+
+        assert locked is cached
+        assert locked.status == "publishing"
+        assert locked.publish_error == "fresh attempt state"
+        assert locked.attempts == 3
+        assert locked.publish_claim_token == token
 
 
 def test_timeout_budget_override_and_floor():

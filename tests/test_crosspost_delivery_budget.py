@@ -202,3 +202,41 @@ async def test_cancellation_during_preparation_resolves_the_claim(delivery, monk
         if not task.done():
             task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_destination_disabled_during_post_claim_preparation_skips_without_publishing(
+    delivery, monkeypatch
+):
+    enabled = {"bluesky": True}
+    monkeypatch.setattr(
+        platforms, "is_platform_enabled", lambda name: enabled.get(name, True)
+    )
+    preparing = asyncio.Event()
+    release = asyncio.Event()
+
+    async def wait_for_operator_switch(_payload, *, allow_ai):
+        assert allow_ai is True
+        preparing.set()
+        await release.wait()
+        return {"status": "deterministic", "used_ai": False}
+
+    monkeypatch.setattr(platform_editorial, "adapt_payload_with_ai", wait_for_operator_switch)
+    task = asyncio.create_task(s9_growth.crosspost_post(delivery.id, ["bluesky"]))
+    try:
+        await asyncio.wait_for(preparing.wait(), 2)
+        statuses, _errors = journal(delivery)
+        assert statuses == ["publishing"], "the test must switch off after durable claim"
+        enabled["bluesky"] = False
+        release.set()
+        results = await asyncio.wait_for(task, 2)
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    assert [result.status for result in results] == ["skipped"]
+    assert delivery.adapters["bluesky"].calls == 0
+    statuses, _errors = journal(delivery)
+    assert statuses == ["publishing", "skipped"]

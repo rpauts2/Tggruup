@@ -746,6 +746,18 @@ async def crosspost_post(post_pk: int, platforms: list[str]) -> list[CrosspostRe
                     await to_thread(log_result, post.public_id, blocked, attempt)
                     results.append(blocked)
                     continue
+            # Recheck the operator's switch after every awaited preparation and
+            # immediately before the external side effect. The durable claim
+            # makes this a terminal skipped attempt, not a reason to submit.
+            if not is_platform_enabled(name):
+                result = CrosspostResult(
+                    platform=name,
+                    status="skipped",
+                    error="Destination was disabled before delivery; no request was sent.",
+                )
+                await to_thread(log_result, post.public_id, result, attempt)
+                results.append(result)
+                continue
             remaining = _remaining_budget(deadline)
             if remaining <= 0:
                 # Preparation spent the whole window. Nothing was sent, so this

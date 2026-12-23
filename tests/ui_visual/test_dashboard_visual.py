@@ -535,7 +535,14 @@ def test_command_status_marks_retained_snapshot_stale_and_first_failure_unavaila
         browser.close()
 
 
-def test_publish_unknown_post_drawer_requires_reconciliation(dashboard_url):
+@pytest.mark.parametrize("status, has_claim", [
+    ("publish_unknown", False),
+    ("publish_unknown", True),
+    ("draft", True),
+    ("gated", True),
+    ("scheduled", True),
+])
+def test_publish_unknown_post_drawer_requires_reconciliation(dashboard_url, status, has_claim):
     """An uncertain delivery must open an evidence-first drawer, never a blind retry."""
     from playwright.sync_api import sync_playwright
 
@@ -551,7 +558,8 @@ def test_publish_unknown_post_drawer_requires_reconciliation(dashboard_url):
         "excerpt": "Проверяем, не отправлен ли материал повторно.",
         "chars": 420,
         "quality": {},
-        "status": "publish_unknown",
+        "status": status,
+        "publish_recovery_available": has_claim,
         "created_at": "2026-11-11T10:00:00Z",
         "scheduled_at": None,
         "published_at": None,
@@ -581,16 +589,26 @@ def test_publish_unknown_post_drawer_requires_reconciliation(dashboard_url):
     }
 
     reconcile_requests = []
+    events = []
 
     def mock_unknown_api(route):
         path = urlsplit(route.request.url).path
         if route.request.method == "POST" and path == "/api/posts/post-unknown-001/reconcile":
+            events.append("write")
             reconcile_requests.append(json.loads(route.request.post_data or "{}"))
-            payload = {"status": "scheduled"}
+            payload = {"status": "publish_unknown" if has_claim else "scheduled"}
         elif path == "/api/posts":
             payload = {"posts": [post]}
         elif path == "/api/posts/post-unknown-001":
             payload = detail
+        elif path == "/api/posts/post-unknown-001/publish-recovery":
+            events.append("read")
+            payload = {
+                "ok": True, "status": status,
+                "expected_claim_token": "a" * 32 if has_claim else None,
+                "expected_updated_at": "2026-12-22T12:00:00.123456",
+                "expected_context_version": "1a" * 32,
+            }
         else:
             payload = {}
         route.fulfill(
@@ -613,22 +631,70 @@ def test_publish_unknown_post_drawer_requires_reconciliation(dashboard_url):
         card.click()
 
         drawer = page.locator("#drawer")
-        drawer.locator("text=Результат не подтверждён.").wait_for()
-        assert drawer.get_by_role("button", name="Да, пост уже есть").is_visible()
-        assert drawer.get_by_role("button", name="Проверил: поста нет").is_visible()
-        assert drawer.get_by_text(
-            "Не нажимайте повтор, пока не проверите, появился ли пост."
-        ).is_visible()
+        drawer.get_by_role("heading", name=post["hook"], exact=True).wait_for(state="visible")
+        if status == "publish_unknown":
+            drawer.locator("text=Результат не подтверждён.").wait_for()
+            found = drawer.get_by_role("button", name="Да, пост уже есть")
+            assert drawer.get_by_role("button", name="Проверил: поста нет").is_visible()
+            assert drawer.get_by_text(
+                "Не нажимайте повтор, пока не проверите, появился ли пост."
+            ).is_visible()
+        else:
+            found = drawer.get_by_role("button", name="Пост найден: подтвердить")
+            assert drawer.get_by_text("Есть неизвестная попытка публикации.", exact=False).is_visible()
+        assert found.is_visible()
+        assert found.get_attribute("onclick") == (
+            "tgfarmReconcile('post-unknown-001','"
+            + ("confirm_takeover_published" if has_claim else "confirm_published") + "')"
+        )
         assert drawer.get_by_role("button", name="Опубликовать сейчас").count() == 0
         assert drawer.get_by_role("button", name="Повторить после исправления").count() == 0
 
-        page.once("dialog", lambda dialog: dialog.accept())
-        with page.expect_request(
-            lambda request: request.method == "POST"
-            and urlsplit(request.url).path == "/api/posts/post-unknown-001/reconcile"
-        ):
-            drawer.get_by_role("button", name="Проверил: поста нет").click()
-        assert reconcile_requests == [{"action": "retry_after_check", "confirm_not_published": True}]
+        def confirm_review(dialog):
+            events.append("confirm")
+            if has_claim:
+                assert "активного worker нет" in dialog.message
+                assert "aaaaaaaa…aaaa" in dialog.message
+                assert "a" * 32 not in dialog.message
+                assert status in dialog.message
+                assert "2026-12-22T12:00:00.123456" in dialog.message
+                assert "нужна сверка" in dialog.message
+                assert "отдельным действием" in dialog.message
+                assert "Статус не изменится" not in dialog.message
+            dialog.accept()
+
+        page.once("dialog", confirm_review)
+        with page.expect_response(
+            lambda response: response.request.method == "POST"
+            and urlsplit(response.url).path == "/api/posts/post-unknown-001/reconcile"
+        ) as reconciliation:
+            if has_claim:
+                drawer.get_by_role("button", name=(
+                    "Снять блокировку после перезапуска" if status == "publish_unknown"
+                    else "Поста нет: снять блокировку"
+                )).click()
+            else:
+                assert drawer.get_by_role("button", name="Снять блокировку после перезапуска").count() == 0
+                drawer.get_by_role("button", name="Проверил: поста нет").click()
+        expected = {
+            "action": "recover_after_restart" if has_claim else "retry_after_check",
+            "confirm_not_published": True,
+            "expected_updated_at": "2026-12-22T12:00:00.123456",
+            "expected_context_version": "1a" * 32,
+        }
+        if has_claim:
+            expected.update(confirm_no_active_worker=True, expected_claim_token="a" * 32)
+        assert reconciliation.value.status == 200
+        assert reconciliation.value.request.post_data_json == expected
+        assert reconcile_requests == [expected]
+        assert events == ["read", "confirm", "write"]
+        if has_claim:
+            notice = page.locator("#toasts").get_by_text(
+                "Блокировка снята. Материал ожидает сверки; повтор разрешается отдельным действием после проверки площадки.",
+                exact=True,
+            )
+            notice.wait_for(state="visible")
+            assert notice.is_visible()
         browser.close()
 
 
@@ -787,9 +853,18 @@ def test_review_board_shows_unknown_measurements_and_cancels_safe_retry(dashboar
 
     retry_requests: list[str] = []
     dialog_messages: list[str] = []
+    review_events: list[str] = []
 
     def mock_review_api(route):
         path = urlsplit(route.request.url).path
+        if path == "/api/posts/review-unknown-001/publish-recovery":
+            review_events.append("read")
+            route.fulfill(status=200, json={
+                "ok": True, "status": "publish_unknown", "expected_claim_token": None,
+                "expected_updated_at": "2026-12-22T12:00:00.123456",
+                "expected_context_version": "1a" * 32,
+            })
+            return
         if path == "/api/posts/review-unknown-001":
             payload = {
                 "id": "review-unknown-001",
@@ -854,6 +929,7 @@ def test_review_board_shows_unknown_measurements_and_cancels_safe_retry(dashboar
             route.fulfill(status=200, content_type="application/json", body=json.dumps(payload))
             return
         if route.request.method == "POST" and path.endswith("/reconcile"):
+            review_events.append("write")
             retry_requests.append(path)
             route.fulfill(status=200, content_type="application/json", body="{}")
             return
@@ -863,7 +939,13 @@ def test_review_board_shows_unknown_measurements_and_cancels_safe_retry(dashboar
         browser = playwright.chromium.launch()
         page = browser.new_page(viewport={"width": 1440, "height": 960})
         page.route("**/api/**", mock_review_api)
-        page.on("dialog", lambda dialog: (dialog_messages.append(dialog.message), dialog.dismiss()))
+
+        def dismiss_review(dialog):
+            review_events.append("confirm")
+            dialog_messages.append(dialog.message)
+            dialog.dismiss()
+
+        page.on("dialog", dismiss_review)
         page.goto(dashboard_url, wait_until="networkidle")
 
         page.locator('.tab[data-view="review"]').click()
@@ -895,9 +977,11 @@ def test_review_board_shows_unknown_measurements_and_cancels_safe_retry(dashboar
         drawer.wait_for(state="hidden")
         assert open_button.evaluate("(el) => document.activeElement === el")
 
-        card.get_by_role("button", name="Проверил, поста нет — в очередь").click()
+        with page.expect_event("dialog"):
+            card.get_by_role("button", name="Проверил, поста нет — в очередь").click()
         assert len(dialog_messages) == 1
         assert "лично проверили" in dialog_messages[0]
+        assert review_events == ["read", "confirm"]
         assert retry_requests == []
         browser.close()
 

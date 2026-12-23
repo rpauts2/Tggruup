@@ -755,6 +755,27 @@ def _telegram_publish_receipt(message: Any, expected_chat_id: Any) -> TelegramPu
     )
 
 
+def _telegram_receipt_from_task(
+    task: asyncio.Task, expected_chat_id: Any
+) -> TelegramPublishReceipt | None:
+    """Extract a late Telegram receipt from an abandoned provider task."""
+    if task.cancelled():
+        return None
+    try:
+        result = task.result()
+    except TelegramPartialSendError as exc:
+        result = exc.telegram_receipt
+    except Exception:
+        return None
+    try:
+        return _telegram_publish_receipt(result, expected_chat_id)
+    except Exception as exc:  # noqa: BLE001 - a malformed late receipt is not evidence
+        log.warning(
+            "could not parse late Telegram receipt (%s)", type(exc).__name__
+        )
+        return None
+
+
 def _verified_telegram_permalink(value: Any, message_id: Any) -> str | None:
     """Accept only a Telegram message URL whose final path is this message id."""
     expected_id = _recordable_message_id(message_id)
@@ -944,7 +965,9 @@ def _vk_has_own_channel() -> bool:
     return any(p.platform == "vk" and p.enabled for p in get_config().personas)
 
 
-async def _publish_vk(post_id: int, text: str) -> dict:
+async def _publish_vk(
+    post_id: int, text: str, *, claim_token: str | None = None
+) -> dict:
     """Publish one post to the VK community wall via the official API."""
     from tgfarm.core.schemas import CrosspostPayload, CrosspostResult
     from tgfarm.s9_growth.adapters import VkAdapter, log_result
@@ -971,6 +994,22 @@ async def _publish_vk(post_id: int, text: str) -> dict:
     # sources and hashtags. Re-building a payload from the post would duplicate
     # the sources block.
     image_path = await to_thread(_primary_vk_image, post_id)
+    from tgfarm.platforms import is_platform_enabled
+
+    if claim_token is not None and not _publish_claim_is_current(post_id, claim_token):
+        return {
+            "ok": False,
+            "outcome_not_recorded": True,
+            "reason": "publish_claim_lost",
+        }
+    if not is_platform_enabled("vk"):
+        # Image lookup can be slow. The caller owns the primary-post claim and
+        # will release it as a definite no-send; do not enter the VK adapter.
+        return {
+            "ok": True,
+            "skipped": True,
+            "reason": GATE_PLATFORM_DISABLED,
+        }
     payload = CrosspostPayload(
         platform="vk",
         title=title,
@@ -997,6 +1036,7 @@ async def _publish_dzen(
     inline_image: str | None = None,
     inline_caption: str | None = None,
     inline_images: list[tuple[str, str]] | None = None,
+    claim_token: str | None = None,
 ) -> dict:
     """Publish one article through the Dzen web editor.
 
@@ -1044,6 +1084,24 @@ async def _publish_dzen(
     # Every Dzen publication must carry at least one image (lead photo or cover).
     if not (inline_images or cover_path):
         raise PublishError("dzen: publication without image is forbidden")
+
+    # Cover creation happens before this helper and may take a while. Recheck
+    # ownership and the operator switch at the last boundary before entering
+    # the browser publisher; a stale worker must not start a new external send.
+    from tgfarm.platforms import is_platform_enabled
+
+    if claim_token is not None and not _publish_claim_is_current(post_id, claim_token):
+        return {
+            "ok": False,
+            "outcome_not_recorded": True,
+            "reason": "publish_claim_lost",
+        }
+    if not is_platform_enabled("dzen"):
+        return {
+            "ok": True,
+            "skipped": True,
+            "reason": GATE_PLATFORM_DISABLED,
+        }
 
     published = await DzenWebPublisher().publish(
         title, text, cover_path, inline_images=inline_images,
@@ -1121,20 +1179,26 @@ async def _publish_dzen(
     }
 
 
-def _claim_post(post_id: int) -> bool:
+def _claim_post(post_id: int, claim_token: str | None = None) -> bool:
     """Take a post out of the queue atomically.
 
     The in-process publisher serializes batches, but this database claim is
     still required as a final guard against a second process or direct caller.
     Only one worker can move a given `scheduled` row to `publishing`.
     """
+    token = claim_token or uuid.uuid4().hex
     with session_scope() as session:
         result = session.execute(
             update(PostRow)
-            .where(PostRow.id == post_id, PostRow.status == "scheduled")
+            .where(
+                PostRow.id == post_id,
+                PostRow.status == "scheduled",
+                PostRow.publish_claim_token.is_(None),
+            )
             .values(
                 status=canonical_post_status(STATUS_PUBLISHING),
                 attempts=PostRow.attempts + 1,
+                publish_claim_token=token,
                 # the claim timestamp is when publishing *starts*: the stuck
                 # detector measures from here, not from queue time, or a slow
                 # browser publish gets murdered mid-flight
@@ -1508,23 +1572,89 @@ def requeue_unsubmitted(
     return summary
 
 
-def _touch_publish_heartbeat(post_id: int) -> bool:
+def _publish_claim_is_current(post_id: int, claim_token: str) -> bool:
+    """Return whether this exact attempt still owns the publishing row."""
+    with session_scope() as session:
+        return (
+            session.execute(
+                select(PostRow.id).where(
+                    PostRow.id == post_id,
+                    PostRow.status == STATUS_PUBLISHING,
+                    PostRow.publish_claim_token == claim_token,
+                )
+            ).scalar_one_or_none()
+            is not None
+        )
+
+
+def _lock_publish_claim(
+    session: Session, post_id: int, claim_token: str
+) -> PostRow | None:
+    """Atomically fence a state write to the worker holding this claim."""
+    result = session.execute(
+        update(PostRow)
+        .where(
+            PostRow.id == post_id,
+            PostRow.status == STATUS_PUBLISHING,
+            PostRow.publish_claim_token == claim_token,
+        )
+        # A same-value UPDATE acquires the row/write lock before the ORM read,
+        # preventing a concurrent requeue/reclaim from slipping past a check.
+        .values(publish_claim_token=claim_token)
+    )
+    if result.rowcount != 1:
+        return None
+    # The lock does not refresh a row already loaded in this identity map.
+    return session.get(PostRow, post_id, populate_existing=True)
+
+
+def _lock_publish_attempt(
+    session: Session, post_id: int, claim_token: str
+) -> PostRow | None:
+    """Lock a row only while it still carries this exact attempt token.
+
+    This broader fence is used only to preserve evidence from an attempt whose
+    watchdog already moved it to `publish_unknown`. A different claim token is
+    always a different worker and must remain byte-for-byte untouched.
+    """
+    result = session.execute(
+        update(PostRow)
+        .where(
+            PostRow.id == post_id,
+            PostRow.publish_claim_token == claim_token,
+        )
+        .values(publish_claim_token=claim_token)
+    )
+    if result.rowcount != 1:
+        return None
+    return session.get(PostRow, post_id, populate_existing=True)
+
+
+def _touch_publish_heartbeat(post_id: int, claim_token: str) -> bool:
     """Refresh liveness only while this worker still owns the publishing state."""
     with session_scope() as session:
         result = session.execute(
             update(PostRow)
-            .where(PostRow.id == post_id, PostRow.status == "publishing")
+            .where(
+                PostRow.id == post_id,
+                PostRow.status == STATUS_PUBLISHING,
+                PostRow.publish_claim_token == claim_token,
+            )
             .values(publish_heartbeat_at=datetime.now(UTC))
         )
         return result.rowcount == 1
 
 
-async def _publish_heartbeat_loop(post_id: int, interval_s: float = 30.0) -> None:
+async def _publish_heartbeat_loop(
+    post_id: int, claim_token: str, interval_s: float = 30.0
+) -> None:
     """Keep long browser/API publishes alive without masking an abandoned worker."""
     while True:
         await asyncio.sleep(max(1.0, interval_s))
         try:
-            still_publishing = await to_thread(_touch_publish_heartbeat, post_id)
+            still_publishing = await to_thread(
+                _touch_publish_heartbeat, post_id, claim_token
+            )
         except Exception as exc:  # noqa: BLE001 - telemetry must not cancel a live publish
             log.warning("publish heartbeat update failed for post %s (%s)", post_id, type(exc).__name__)
             continue
@@ -1547,6 +1677,111 @@ class PublishTimeout(RuntimeError):
     or a stalled HTTP request must not consume the whole publication window and
     starve every other post.
     """
+
+    def __init__(self, message: str, *, provider_task_pending: bool = False) -> None:
+        super().__init__(message)
+        # The outer attempt can be parked as unknown while a cancellation-
+        # resistant provider coroutine is still capable of an external send.
+        self.provider_task_pending = provider_task_pending
+
+
+async def _release_publish_claim_after_provider_done(
+    task: asyncio.Task,
+    post_id: int,
+    claim_token: str,
+    *,
+    public_id: str | None = None,
+    telegram_target: Any = None,
+) -> None:
+    """Release the exact attempt fence after an abandoned provider task exits.
+
+    Yield once so the outer timeout/cancellation handler can commit unknown,
+    then clear only the same token on that row. A replacement claim is never
+    touched, and a row still in publishing remains fenced.
+    """
+    late_receipt = (
+        _telegram_receipt_from_task(task, telegram_target)
+        if telegram_target is not None
+        else None
+    )
+    _discard_task_result(task)
+    for _ in range(500):
+        await asyncio.sleep(0.01)
+        with session_scope() as session:
+            row = session.get(PostRow, post_id)
+            if row is None or row.publish_claim_token != claim_token:
+                return
+            if (
+                row.status == STATUS_PUBLISH_UNKNOWN
+                or row.status in SEND_AUTHORIZING_STATUSES
+            ):
+                locked = _lock_publish_attempt(session, post_id, claim_token)
+                if locked is None:
+                    return
+                # Only the refreshed row under the write lock can authorize
+                # cleanup: the status may have changed since the initial read.
+                if not (
+                    locked.status == STATUS_PUBLISH_UNKNOWN
+                    or locked.status in SEND_AUTHORIZING_STATUSES
+                ):
+                    return
+                if (
+                    late_receipt is not None
+                    and public_id is not None
+                    and late_receipt.message_id is not None
+                ):
+                    locked.tg_message_id = late_receipt.message_id
+                    if late_receipt.chat_id is not None:
+                        locked.tg_chat_id = late_receipt.chat_id
+                    _journal_telegram_receipt(session, public_id, late_receipt)
+                if locked.status == STATUS_PUBLISH_UNKNOWN:
+                    locked.publish_claim_token = None
+                # Keep a concurrent send-authorizing verdict fenced even though
+                # its exact attempt's late receipt is now durable.
+                return
+            if row.status != STATUS_PUBLISHING:
+                return
+    log.error(
+        "publish claim remains fenced after provider task ended for post %s; "
+        "state did not leave publishing",
+        post_id,
+    )
+
+
+def _track_abandoned_publish_task(
+    task: asyncio.Task,
+    post_id: int,
+    claim_token: str | None,
+    *,
+    public_id: str | None = None,
+    telegram_target: Any = None,
+) -> None:
+    """Consume a late result and release its durable fence after it really ends."""
+    if claim_token is None:
+        task.add_done_callback(_discard_task_result)
+        return
+
+    def provider_done(done_task: asyncio.Task) -> None:
+        try:
+            asyncio.get_running_loop().create_task(
+                _release_publish_claim_after_provider_done(
+                    done_task,
+                    post_id,
+                    claim_token,
+                    public_id=public_id,
+                    telegram_target=telegram_target,
+                )
+            )
+        except RuntimeError:
+            # A closing loop cannot run the callback; the persisted token remains
+            # a safe stop signal for operator reconciliation.
+            log.warning(
+                "provider task ended after event-loop shutdown for post %s; "
+                "claim remains fenced",
+                post_id,
+            )
+
+    task.add_done_callback(provider_done)
 
 
 #: Conservative per-platform budgets. Dzen is a browser flow and needs the
@@ -1602,6 +1837,9 @@ async def _await_publish(
     timeout_s: float,
     platform: str,
     post_id: int,
+    claim_token: str | None = None,
+    public_id: str | None = None,
+    telegram_target: Any = None,
     cancel_grace_s: float | None = None,
 ):
     """Await one platform call with its own deadline and bounded cancellation.
@@ -1613,11 +1851,50 @@ async def _await_publish(
     """
     grace = DEFAULT_PUBLISH_CANCEL_GRACE_S if cancel_grace_s is None else cancel_grace_s
     task = asyncio.ensure_future(coro)
-    done, _ = await asyncio.wait({task}, timeout=timeout_s)
+
+    def retain_provider_outcome(exc: BaseException) -> None:
+        pending = not task.done()
+        setattr(exc, "provider_task_pending", pending)
+        if pending:
+            _track_abandoned_publish_task(
+                task,
+                post_id,
+                claim_token,
+                public_id=public_id,
+                telegram_target=telegram_target,
+            )
+        else:
+            late_receipt = (
+                _telegram_receipt_from_task(task, telegram_target)
+                if platform == "telegram" and telegram_target is not None
+                else None
+            )
+            if late_receipt is not None:
+                setattr(exc, "telegram_receipt", late_receipt)
+            _discard_task_result(task)
+
+    try:
+        done, _ = await asyncio.wait({task}, timeout=timeout_s)
+    except asyncio.CancelledError as exc:
+        task.cancel()
+        try:
+            await asyncio.wait({task}, timeout=grace)
+        except asyncio.CancelledError:
+            # A second shutdown cancellation must not make us forget the provider
+            # task. Its durable token remains fenced until the callback can run.
+            pass
+        retain_provider_outcome(exc)
+        raise
     if task in done:
         return task.result()
     task.cancel()
-    done, pending = await asyncio.wait({task}, timeout=grace)
+    try:
+        done, pending = await asyncio.wait({task}, timeout=grace)
+    except asyncio.CancelledError as exc:
+        # The deadline already requested provider cancellation. A shutdown during
+        # its grace wait must still retain this task and its exact claim fence.
+        retain_provider_outcome(exc)
+        raise
     if task in done and not task.cancelled():
         try:
             task.result()
@@ -1636,10 +1913,13 @@ async def _await_publish(
             post_id,
             platform,
         )
-    _discard_task_result(task)
-    raise PublishTimeout(
-        f"{platform} publish exceeded {timeout_s:g}s (deadline); outcome is unknown"
+    timeout = PublishTimeout(
+        f"{platform} publish exceeded {timeout_s:g}s (deadline); outcome is unknown",
     )
+    # Even a successful response during cancellation grace is still unknown,
+    # but the receipt it returned is durable evidence for operator reconciliation.
+    retain_provider_outcome(timeout)
+    raise timeout
 
 
 def _dry_run_remote_id(platform: str, post_id: int) -> str:
@@ -1855,6 +2135,67 @@ def _journal_telegram_receipt(
     )
 
 
+def _record_primary_pre_send_skip(
+    post_id: int, platform: str, claim_token: str
+) -> bool:
+    """Release a claimed primary post after a confirmed no-send switch gate.
+
+    The conditional update is the durable verdict: only the worker whose row is
+    still `publishing` under this exact claim token may put the post back in the
+    retryable queue. A later claim has a new token even if an operator reset the
+    retry counter, so preserve that newer worker's ownership.
+    """
+    reason = f"{platform} destination disabled before delivery; no request was sent"
+    now = datetime.now(UTC)
+    with session_scope() as session:
+        result = session.execute(
+            update(PostRow)
+            .where(
+                PostRow.id == post_id,
+                PostRow.status == STATUS_PUBLISHING,
+                PostRow.publish_claim_token == claim_token,
+            )
+            .values(
+                status=canonical_post_status(STATUS_SCHEDULED),
+                scheduled_at=now,
+                # _claim_post charged one attempt, but this exact claim is
+                # confirmed not to have sent a request. Restore only that charge.
+                attempts=PostRow.attempts - 1,
+                publish_heartbeat_at=None,
+                publish_claim_token=None,
+                publish_error=reason,
+            )
+        )
+        return result.rowcount == 1
+
+
+def _primary_pre_send_skip_result(
+    post_id: int, platform: str, claim_token: str
+) -> dict:
+    """Record a no-send skip without fabricating ownership or publication."""
+    if _record_primary_pre_send_skip(post_id, platform, claim_token):
+        return {"ok": True, "skipped": True, "reason": GATE_PLATFORM_DISABLED}
+    return {
+        "ok": False,
+        "error": (
+            f"{platform} was disabled before delivery, but post {post_id} was no longer "
+            f"under this claim; newer row ownership was preserved"
+        ),
+        "outcome_not_recorded": True,
+        "post_id": post_id,
+    }
+
+
+def _primary_claim_lost_result(post_id: int, platform: str) -> dict:
+    """Report that this attempt lost ownership without touching the new one."""
+    return {
+        "ok": False,
+        "error": f"{platform} publish claim for post {post_id} is no longer current",
+        "outcome_not_recorded": True,
+        "post_id": post_id,
+    }
+
+
 async def _publish_one(
     post_id: int,
     target: int | str,
@@ -1919,10 +2260,13 @@ async def _publish_one(
         )
         return {"ok": True, "dry_run": True, "reason": dry_reason, "post_id": post_id}
 
-    if not _claim_post(post_id):
+    claim_token = uuid.uuid4().hex
+    if not _claim_post(post_id, claim_token):
         return {"ok": True, "skipped": True, "reason": "already claimed"}
 
-    heartbeat_task = asyncio.create_task(_publish_heartbeat_loop(post_id))
+    heartbeat_task = asyncio.create_task(
+        _publish_heartbeat_loop(post_id, claim_token)
+    )
     budget = publish_timeout_seconds(platform, settings)
     message_id = None
     #: Where Dzen and VK put their identifier: on the journal, not on the post.
@@ -1948,6 +2292,12 @@ async def _publish_one(
                 raise PublishImageRequired(
                     "dzen rejects text-only posts and no cover could be rendered"
                 )
+        if not _publish_claim_is_current(post_id, claim_token):
+            await _stop_publish_heartbeat(heartbeat_task)
+            return _primary_claim_lost_result(post_id, platform)
+        if not is_platform_enabled(platform):
+            await _stop_publish_heartbeat(heartbeat_task)
+            return _primary_pre_send_skip_result(post_id, platform, claim_token)
         if platform == "dzen":
             inline_images = inline_media
             if isinstance(inline_media, tuple):
@@ -1958,21 +2308,38 @@ async def _publish_one(
                     text,
                     media,
                     inline_images=inline_images,
+                    claim_token=claim_token,
                 ),
                 timeout_s=budget,
                 platform=platform,
                 post_id=post_id,
+                claim_token=claim_token,
+                public_id=public_id,
+                telegram_target=target,
             )
+            if outcome.get("skipped") and outcome.get("reason") == GATE_PLATFORM_DISABLED:
+                await _stop_publish_heartbeat(heartbeat_task)
+                return _primary_pre_send_skip_result(post_id, platform, claim_token)
+            if outcome.get("outcome_not_recorded"):
+                await _stop_publish_heartbeat(heartbeat_task)
+                return _primary_claim_lost_result(post_id, platform)
             message_id = outcome.get("message_id")
             remote_id = outcome.get("remote_id")
             published_url = outcome.get("url")
         elif platform == "vk":
             outcome = await _await_publish(
-                _publish_vk(post_id, text),
+                _publish_vk(post_id, text, claim_token=claim_token),
                 timeout_s=budget,
                 platform=platform,
                 post_id=post_id,
+                claim_token=claim_token,
             )
+            if outcome.get("skipped") and outcome.get("reason") == GATE_PLATFORM_DISABLED:
+                await _stop_publish_heartbeat(heartbeat_task)
+                return _primary_pre_send_skip_result(post_id, platform, claim_token)
+            if outcome.get("outcome_not_recorded"):
+                await _stop_publish_heartbeat(heartbeat_task)
+                return _primary_claim_lost_result(post_id, platform)
             message_id = outcome.get("message_id")
             remote_id = outcome.get("remote_id")
             published_url = outcome.get("url")
@@ -1982,6 +2349,9 @@ async def _publish_one(
                 timeout_s=budget,
                 platform=platform,
                 post_id=post_id,
+                claim_token=claim_token,
+                public_id=public_id,
+                telegram_target=target,
             )
             telegram_receipt = _telegram_publish_receipt(send_result, target)
             message_id = telegram_receipt.message_id
@@ -2000,18 +2370,22 @@ async def _publish_one(
         # remote side effect may already have happened, so never leave a live
         # heartbeat behind and never put this post straight back in the queue.
         await _stop_publish_heartbeat(heartbeat_task)
+        provider_task_active = bool(getattr(exc, "provider_task_pending", False))
         cancelled_receipt = getattr(exc, "telegram_receipt", None)
         with session_scope() as session:
-            post = session.get(PostRow, post_id)
-            # `publisher_owns`, spelled as the predicate so the one guard that
-            # already existed here and the four that did not cannot drift apart.
-            if post and publisher_owns(post.status):
+            post = _lock_publish_attempt(session, post_id, claim_token)
+            if post and post.status == STATUS_PUBLISHING:
                 post.status = canonical_post_status(STATUS_PUBLISH_UNKNOWN)
                 post.publish_heartbeat_at = None
                 post.publish_error = "publisher task cancelled; verify platform before retry"
+                if not provider_task_active:
+                    post.publish_claim_token = None
             if (
                 post
-                and post.status == STATUS_PUBLISH_UNKNOWN
+                and (
+                    post.status == STATUS_PUBLISH_UNKNOWN
+                    or post.status in SEND_AUTHORIZING_STATUSES
+                )
                 and platform == "telegram"
                 and isinstance(cancelled_receipt, TelegramPublishReceipt)
             ):
@@ -2020,6 +2394,12 @@ async def _publish_one(
                 if cancelled_receipt.chat_id is not None:
                     post.tg_chat_id = cancelled_receipt.chat_id
                 _journal_telegram_receipt(session, public_id, cancelled_receipt)
+            if (
+                post
+                and post.status == STATUS_PUBLISH_UNKNOWN
+                and not provider_task_active
+            ):
+                post.publish_claim_token = None
         log.error(
             "publish task cancelled for %s (%s); reconciliation required",
             post_id,
@@ -2028,7 +2408,9 @@ async def _publish_one(
         raise
     except Exception as exc:  # noqa: BLE001 - retry later
         await _stop_publish_heartbeat(heartbeat_task)
-        if platform == "telegram" and isinstance(exc, TelegramPartialSendError):
+        if platform == "telegram" and isinstance(
+            getattr(exc, "telegram_receipt", None), TelegramPublishReceipt
+        ):
             telegram_receipt = _telegram_publish_receipt(exc.telegram_receipt, target)
             message_id = telegram_receipt.message_id
             published_url = telegram_receipt.url
@@ -2046,6 +2428,9 @@ async def _publish_one(
             )
         # A timeout/reset after sending may mean the platform already accepted it.
         ambiguous = isinstance(exc, TelegramPartialSendError) or _is_ambiguous_publish_error(exc)
+        provider_task_active = bool(
+            isinstance(exc, PublishTimeout) and exc.provider_task_pending
+        )
         permanent = _is_permanent_publish_error(exc)
         retry_after_seconds = _publish_retry_after_seconds(exc)
         lower_error = raw_error_text.lower()
@@ -2061,34 +2446,20 @@ async def _publish_one(
         attempts = 1
         outcome_refused: str | None = None
         with session_scope() as session:
-            post = session.get(PostRow, post_id)
+            # The provider outcome is uncertain if this token no longer owns
+            # the row, so keep a stop-signal in the exact worker-owned row states
+            # without replacing their verdict. A watchdog-published unknown
+            # retains its row status and only gets same-attempt receipt evidence.
+            post = _lock_publish_attempt(session, post_id, claim_token)
             if post:
                 attempts = max(1, int(post.attempts or 1))
-                if not publisher_owns(post.status):
-                    # The row left `publishing` while this worker was waiting on
-                    # the platform, so another path has already recorded this
-                    # attempt. Writing `failed`/`scheduled`/`publish_unknown` over
-                    # it would be a second, unasked-for verdict on the same send —
-                    # and over a `published` row, an erasure of a real one.
-                    outcome_refused = (
-                        f"publish failure not recorded: row is {post.status!r}, not "
-                        f"{STATUS_PUBLISHING!r}; its outcome already belongs to another path"
-                    )
-                    if (
-                        post.status == STATUS_PUBLISH_UNKNOWN
-                        and platform == "telegram"
-                        and telegram_receipt is not None
-                    ):
-                        if message_id is not None:
-                            post.tg_message_id = message_id
-                        if telegram_receipt.chat_id is not None:
-                            post.tg_chat_id = telegram_receipt.chat_id
-                        _journal_telegram_receipt(session, public_id, telegram_receipt)
-                else:
+                if post.status == STATUS_PUBLISHING:
                     post.publish_error = error_text[:400]
                     post.publish_heartbeat_at = None
                     if ambiguous:
                         post.status = canonical_post_status(STATUS_PUBLISH_UNKNOWN)
+                        if not provider_task_active:
+                            post.publish_claim_token = None
                         # Keep scheduled_at as the start timestamp for this attempt.
                         if platform == "telegram" and telegram_receipt is not None:
                             if message_id is not None:
@@ -2101,6 +2472,7 @@ async def _publish_one(
                         # The operator can explicitly requeue it after fixing the cause.
                         post.status = canonical_post_status(STATUS_FAILED)
                         post.scheduled_at = None
+                        post.publish_claim_token = None
                         terminal_failure = True
                     else:
                         if retry_after_seconds is not None:
@@ -2111,6 +2483,42 @@ async def _publish_one(
                             next_attempt_at = datetime.now(UTC) + timedelta(minutes=retry_min)
                         post.status = canonical_post_status(STATUS_SCHEDULED)
                         post.scheduled_at = next_attempt_at
+                        post.publish_claim_token = None
+                else:
+                    outcome_refused = (
+                        f"publish failure not recorded: row is {post.status!r}, not "
+                        f"{STATUS_PUBLISHING!r}; its outcome already belongs to another path"
+                    )
+                    if post.status in SEND_AUTHORIZING_STATUSES:
+                        if ambiguous or provider_task_active:
+                            # Preserve the concurrent status verdict, but make
+                            # this exact row unclaimable until operator review.
+                            post.publish_claim_token = claim_token
+                        else:
+                            # A definite rejection has no live remote send. Drop
+                            # the stale fence but do not overwrite the other path.
+                            post.publish_claim_token = None
+                    if (
+                        post.publish_claim_token == claim_token
+                        and platform == "telegram"
+                        and telegram_receipt is not None
+                    ):
+                        if message_id is not None:
+                            post.tg_message_id = message_id
+                        if telegram_receipt.chat_id is not None:
+                            post.tg_chat_id = telegram_receipt.chat_id
+                        _journal_telegram_receipt(session, public_id, telegram_receipt)
+                    if (
+                        post.status == STATUS_PUBLISH_UNKNOWN
+                        and not provider_task_active
+                        and post.publish_claim_token == claim_token
+                    ):
+                        post.publish_claim_token = None
+            else:
+                outcome_refused = (
+                    "publish failure not recorded: this worker no longer owns the claim; "
+                    "a newer or reconciled attempt owns the row"
+                )
         if outcome_refused is not None:
             log.error(
                 "s7: %s for post %s (%s): %s", outcome_refused, post_id, platform, error_text
@@ -2162,10 +2570,27 @@ async def _publish_one(
 
         for attempt in range(3):
             try:
-                row = session.get(PostRow, post_id)
+                row = _lock_publish_attempt(session, post_id, claim_token)
                 if row is None:
+                    refusal = (
+                        "publication not recorded: this worker no longer owns the claim; "
+                        "a newer or reconciled attempt owns the row"
+                    )
                     break
-                if not publish_outcome_allowed(row.status, STATUS_PUBLISHED):
+                if row.status == STATUS_PUBLISH_UNKNOWN:
+                    refusal = (
+                        f"publication not recorded: the same claim was parked as "
+                        f"{STATUS_PUBLISH_UNKNOWN}; verify the destination before retry"
+                    )
+                    if platform == "telegram" and telegram_receipt is not None:
+                        if message_id is not None:
+                            row.tg_message_id = message_id
+                        if telegram_receipt.chat_id is not None:
+                            row.tg_chat_id = telegram_receipt.chat_id
+                        _journal_telegram_receipt(session, public_id, telegram_receipt)
+                    row.publish_claim_token = None
+                    break
+                if row.status != STATUS_PUBLISHING:
                     # The only writer of `published` in this module, and the one
                     # place a fabrication still fitted: the heartbeat watchdog, an
                     # operator reconciliation or a second worker can put this row
@@ -2186,6 +2611,7 @@ async def _publish_one(
                         row.status = canonical_post_status(STATUS_PUBLISH_UNKNOWN)
                         row.publish_heartbeat_at = None
                         row.publish_error = refusal[:400]
+                        row.publish_claim_token = None
                         refusal += f"; parked as {STATUS_PUBLISH_UNKNOWN} so it is not sent twice"
                     if (
                         row.status == STATUS_PUBLISH_UNKNOWN
@@ -2197,6 +2623,8 @@ async def _publish_one(
                         if telegram_receipt.chat_id is not None:
                             row.tg_chat_id = telegram_receipt.chat_id
                         _journal_telegram_receipt(session, public_id, telegram_receipt)
+                    if row.status == STATUS_PUBLISH_UNKNOWN:
+                        row.publish_claim_token = None
                     break
                 if not has_publication_evidence(
                     session,
@@ -2213,6 +2641,7 @@ async def _publish_one(
                     # already moves these rows to after the fact.
                     row.status = canonical_post_status(STATUS_PUBLISH_UNKNOWN)
                     row.publish_heartbeat_at = None
+                    row.publish_claim_token = None
                     if platform == "telegram" and telegram_receipt is not None:
                         if message_id is not None:
                             row.tg_message_id = message_id
@@ -2271,6 +2700,7 @@ async def _publish_one(
                     # `published` status that depends on it.
                     row.tg_message_id = message_id
                 row.publish_heartbeat_at = None
+                row.publish_claim_token = None
                 if platform == "telegram":
                     # Only the confirmed Bot API destination is stored as observed.
                     row.tg_chat_id = telegram_receipt.chat_id if telegram_receipt else None
@@ -2568,8 +2998,8 @@ async def _publish_due_once(
                 if result.get("skipped"):
                     skipped += 1
                     reason = str(result.get("reason") or "")
-                    if reason == GATE_UNKNOWN_TG_CHAT:
-                        gates[reason] = gates.get(reason, 0) + 1
+                    if reason in gates:
+                        gates[reason] += 1
                     continue
                 sent += 1
                 if platform == "dzen":

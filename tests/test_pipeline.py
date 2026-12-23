@@ -30,6 +30,9 @@ def scored(title: str, text: str = "", url: str = "", niche="tech", weight=0.6) 
 @pytest.mark.asyncio
 async def test_publish_tick_runs_only_the_publisher(monkeypatch):
     from tgfarm import pipeline, s7_publish
+    from tgfarm.db.models import PipelineRun
+    from tgfarm.db.session import session_scope
+    from sqlalchemy import select
 
     calls = []
 
@@ -47,8 +50,17 @@ async def test_publish_tick_runs_only_the_publisher(monkeypatch):
 
     assert calls == ["publish"]
     assert result["errors"] == []
-    assert result["stages"]["s7_publish"]["scheduled"] == 2
-    assert result["stages"]["s7_publish"]["published"] == 1
+    assert result["stages"]["s7_publish_due"]["scheduled"] == 2
+    assert result["stages"]["s7_publish_due"]["published"] == 1
+
+    with session_scope() as session:
+        rows = session.execute(
+            select(PipelineRun).where(PipelineRun.run_id == result["run_id"])
+        ).scalars().all()
+
+    assert {row.stage for row in rows} == {"s7_publish_due", "publish_tick"}
+    aggregate = next(row for row in rows if row.stage == "publish_tick")
+    assert aggregate.meta["decision"]["reason"] == "published"
 
 
 @pytest.mark.asyncio

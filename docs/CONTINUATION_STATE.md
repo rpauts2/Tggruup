@@ -723,3 +723,97 @@ process restart, production write, CI or push was performed.
 - The Windows job timeout is now 60 minutes. P57-A remains RUNNING until a fresh remote run completes both Linux and Windows jobs, smoke, and packaged build checks.
 - P57-B is assigned to /root/next_queue_candidate with exclusive paths tgfarm/s9_growth/__init__.py and tests/test_crosspost_delivery_budget.py. Target: RED-first test and final pre-send destination-enabled recheck through the scheduler crosspost consumer.
 - Queue validation before P57-B registration was 133 tasks/0 problems; re-run after registration. Local P56 suite remains **5544 passed, 0 failed, 33 skipped, 4 xfailed, 2 warnings in 830.70s**. No live provider call, publication, production DB write, or process restart occurred.
+
+## Checkpoint - 2026-12-22 P57-B accepted offline; P57-C active
+
+- P57-B's destination-switch race fix is coordinator-accepted offline. Independent focused reruns: **5 passed, 0 failed, 2.81s**; skipped/deadline consumer seam: **30 passed, 0 failed, 3.94s**. The RED run was **1 failed, 4 deselected, 2.02s**. The test proves durable publishing-to-skipped and zero adapter calls after Bluesky is switched off during preparation.
+- P57-C is assigned to /root/next_queue_candidate on tgfarm/s7_publish/__init__.py and tests/test_primary_publish_switch_race.py. Audit found a separate Dzen/VK race in primary publication after awaited cover/image preparation and before publisher calls.
+- Queue validation after P57-C registration: **135 tasks, 0 problems**. Local P57-B checks are green. Full suite has not been rerun for P57-B.
+- CI run 50998315469 at e96324ad5c2960225c8252bbf42b6d53992444cf: Linux full suite and offline smoke succeeded; Windows is still in full pytest, with Windows smoke and packaging pending. Do not push until it finishes to avoid cancelling the run.
+- No live provider call, real publication, production database write, or process restart occurred. P57-B is uncommitted; no new commit or push was made.
+- Next: implement P57-C RED-first, then review its primary publisher seam. Once product edits stop, inspect CI, freeze one complete regression, and deliver the accepted wave only to github/main.
+
+## Checkpoint - P57 accepted; P58-A active
+
+- Baseline CI 50998315469 completed successfully on Linux and Windows; exact counts are in WORKPLAN_20261222.md. P57-A is VERIFIED.
+- P57-B/C preserved and accepted offline; C consumer seam: 245 passed/0 failed/14.29s. New work remains uncommitted.
+- P58-A registered under coordinator: only pipeline.py and pipeline/chain-report tests. Rename fast tick stage, preserve aggregate decision. Subagent launch failed (no thread with id); coordinator continues directly.
+- Next: RED/GREEN P58-A, then freeze files for one full offline suite and preflight. No live operations.
+
+## P58-A accepted; combined regression pending
+
+- Fast tick now returns and journals s7_publish_due; full-cycle s7_publish and aggregate publish_tick decision remain unchanged. Independent read-only consumer review accepted.
+- RED: 1 failed/1 passed/92 deselected/3.55s. GREEN: 2 passed/92 deselected/3.05s. Consumer seam: 117 passed/4 xfailed/0 failed/18.42s.
+- P57-B/C and P58-A implementation files were frozen; the combined offline regression and preflight have now passed. See the checkpoint below. Live scheduler/provider behavior remains UNKNOWN.
+
+## Checkpoint - 2026-12-22 P57-B/C and P58-A regression complete
+
+- Frozen full suite: **5548 passed, 0 failed, 33 skipped, 4 xfailed, 2 warnings in 2715.03s (45:15)**; native exit code 0. The two warnings are existing Starlette/httpx deprecations.
+- Preflight passed: `compileall`, `node --check tgfarm/ui/app.js`, queue validation (**136 tasks, 0 problems**), secret scan (two key-shaped entries only in ignored local `.env`; no tracked finding), and `git diff --check`.
+- `github/main` was freshly checked and still matches base `e96324ad5c2960225c8252bbf42b6d53992444cf`. Scoped P57-B and P58-A reviews found no blockers; integrated review is running.
+- P57-B/C and P58-A remain uncommitted until integrated review finishes. Next: complete final diff review, commit the wave, push only to `github/main`, and inspect the new Linux and Windows CI jobs.
+- No live provider call, real publication, production DB write, or serve/desktop process restart occurred. Live scheduler/provider behavior remains `UNKNOWN`.
+
+## Checkpoint - 2026-12-22 P57-C reopened after integrated review
+
+- Independent integrated review found two P57-C blockers: `_publish_one` treated Dzen helper `skipped` and `outcome_not_recorded` as missing publication evidence; and a late Telegram partial-send receipt was lost when the watchdog had already parked the same attempt as `publish_unknown`. A separate audit found no additional stale-token overwrite and confirmed a residual check-then-call gap before external provider entry.
+- RED-first new regressions: **2 failed, 2 passed, 16.01s**. Failures reproduced both blockers; lost-claim and replacement-token controls passed. Fixes now handle Dzen's final helper outcomes and preserve the receipt only when the exact attempt token still matches, leaving status `publish_unknown`.
+- Focused post-fix publishing seam: **214 passed, 0 failed, 38.57s**. The earlier full-suite result (**5548 passed, 33 skipped, 4 xfailed, 0 failed**) predates these final fixes and is pre-review evidence, not current acceptance. Fresh full-suite and preflight runs are pending.
+- P57-C queue ownership is reopened as `RUNNING`; `docs/WORKPLAN_20261222.md` records the blockers and evidence. P57-B and P58-A retain scoped offline acceptance. No live provider call, publication, production DB write, or process restart occurred; live behavior remains `UNKNOWN`.
+- Next: complete independent post-fix review, freeze product changes, run one full suite and preflight, inspect the final diff, then commit/push only to freshly verified `github/main` and inspect CI.
+
+## Checkpoint - 2026-12-22 P57-D implementation and seams
+
+- Resumed the dirty candidate at `e96324a` without discarding prior P57-B/C/P58-A work. P57-D added durable claim-token fencing, late provider cleanup and operator-only restart recovery; the latter is now bound to the exact token returned by a post-scoped authenticated read. Ordinary UI projection returns only `publish_recovery_available`, and the drawer fetches the full token only on explicit recovery click.
+- Added atomic retry transition (`publish_unknown` + NULL token) and exact-token locking around detached late receipt cleanup. Failure/cancellation handlers no longer replace another concurrent `draft`/`gated`/`scheduled` verdict with `publish_unknown`; they preserve that verdict and retain the token fence.
+- RED for six takeover cases: **6 failed** (ambiguous partial failure and cancellation across draft/gated/scheduled); GREEN consumer seam: **315 passed, 0 failed, 1 warning in 42.81s**. Expanded consumer seam: **474 passed, 4 xfailed, 0 failed, 1 warning in 28.12s**. UI contracts: **23 passed, 0 failed, 1 warning in 20.05s**. Exact recovery cases: **6 passed, 0 failed, 15 deselected, 1 warning in 10.63s**. Focused target claim/timeout set: **29 passed, 0 failed, 1 warning in 4.82s**. Pipeline reconciliation: **1 passed, 93 deselected, 0 failed in 1.99s**. Full logs are not persisted as acceptance logs; this checkpoint records inline pytest summaries.
+- Preflight: compileall passed; Node `--check` passed; queue **137 tasks/0 problems**; secret scan showed only two key-shaped values in ignored `.env` lines 25/32 and no tracked findings; `git diff --check` passed.
+- Restart/recovery audit found (a) operator attestation is not a cross-process liveness check, (b) retries/recovery require exact attempt identity and conditional writes, and (c) no auto-clear on restart is correct. Token-bound recovery, atomic retry, and exact-token detached cleanup were added. This does not prove distributed multi-worker safety or remote-provider cessation. Existing full suite evidence (5559 passes) predates P57-D and is historical only.
+- Two independent reviews remain active: an API state-concurrency review and integrated whole-diff review. Next: collect reviews, fix verified blockers with RED-first tests, rerun focused seams/preflight, freeze once, then run one new full offline regression. No production/live operation or delivery performed.
+
+## Checkpoint - 2026-12-22 P57-B/C and P58-A accepted offline
+
+- Independent final review accepted P57-C with no blocker. The review verified Dzen skip/lost-claim outcomes before publication evidence checks, same-token Telegram receipt preservation without changing `publish_unknown`, and actual Dzen publisher entry tracking. Its focused rerun passed **14 passed, 0 failed in 2.18s**.
+- Independent P57-B/P58-A review accepted the switch gate and fast-tick journal-stage change; combined consumer seam was **147 passed, 4 xfailed, 0 failed in 8.98s**. The broader publishing seam was **408 passed, 0 failed**.
+- Fresh full suite after all implementation edits: **5559 passed, 0 failed, 33 skipped, 4 xfailed, 2 warnings in 888.20s**. Preflight passed: compileall, Node syntax, queue validation (**136 tasks, 0 problems**), secret scan (only ignored `.env` key-shaped entries; no tracked findings), and `git diff --check`.
+- Fresh `git ls-remote github refs/heads/main` still matches `e96324ad5c2960225c8252bbf42b6d53992444cf`. The final candidate is uncommitted. Next: complete coordinator full-diff review, commit the logical wave, push only to `github/main`, then inspect Linux and Windows CI.
+- No live provider call, real publication, production DB write, or serve/desktop restart occurred. Live behavior remains `UNKNOWN`; the provider-entry check-then-call window remains a known risk.
+
+## Checkpoint - 2026-12-22 P57-D parallel ownership restored
+
+- The current dirty tree remains on `main` at `e96324ad5c2960225c8252bbf42b6d53992444cf`. All existing P57-B/C/D/P58-A changes are preserved. Earlier full-suite numbers predate the current P57-D version/receipt work and are not acceptance for this tree.
+- Four agents are active with disjoint write ownership, recorded in P57-D `history` in `docs/orchestration/queue.yaml`: Chandrasekhar owns S7 and timeout/switch tests; Godel owns API and reconciliation tests; Kepler owns UI, UI contract/visual tests and API contract documentation; Newton reviews read-only. Coordinator owns queue/workplan/checkpoint and final integration.
+- Immediate work: reproduce/fix cached ORM status during exact-token detached cleanup, verify reviewed token/version API and UI contracts, collect independent review, then freeze all source/tests for one fresh offline full suite with a saved log and native exit marker.
+- Coordinator seam for preserved crosspost/chain-reader work: **53 passed, 4 xfailed, 0 failed in 7.45s**. Queue validation: **137 tasks, 0 problems**. These are scoped checks, not current-tree full acceptance. Live provider behavior remains `UNKNOWN`.
+- Independent reviewer subsequently returned `REQUEST_CHANGES`: stale retry after a late receipt, and automatic reclaim after recovery of a retained `scheduled` row. API/frontend workers resumed their same exclusive paths. Approved additive contract: `expected_context_version` binds reviewed journal/destination inputs; recovery parks eligible rows as `publish_unknown`, requiring a separate retry. Publisher remains read-only. The full run `.zwork/p57d-final-20261222-212823/` was interrupted at 15% and must not count as acceptance.
+- Security incident: API worker confirmed an Upstash Context7 credential appeared in process `CommandLine` diagnostic tool output. The value was not repeated or written into repository files; owner was informed that rotation is required. No rotation was attempted.
+
+## Checkpoint - 2026-12-22 P57-D accepted offline
+
+1. **Result:** P57-D is `INTEGRATED` / `COORDINATOR_ACCEPTED` offline. Four parallel agents finished; current tree remains uncommitted on `main` at `e96324ad5c2960225c8252bbf42b6d53992444cf`.
+2. **Changes:** preserved P57-B/C/P58-A and closed S7 cached-state cleanup, timeout-grace task/receipt, API stale proof-context and recovery replay gaps. Relevant owners and paths are in P57-D queue history.
+3. **Integration:** exact-token S7 locks refresh ORM state; all four public reconcile actions use reviewed row/token plus `expected_context_version` and SQL journal/destination predicates. UI reads/copies versions before confirmation. Recovery parks eligible rows as `publish_unknown`; only a separate operator-authorized retry can schedule them.
+4. **Verification:** coordinator seam **655 passed, 4 xfailed, 0 failed, 1 warning/41.14s**. Independent ACCEPT: **169 passed/12.90s**, plus **2 passed/2.55s** public-route probes. New full offline `pytest -q`: **5698 passed, 37 skipped, 4 xfailed, 0 failed, 2 warnings/717.70s**, native exit **0**. All **526** source/test/tool/config manifest entries are unchanged. Log, `pytest.exit`, and before/after manifests: `.zwork/p57d-final-20261222-214152/`. Compileall, Node syntax, secret scan, diff-check and queue **137/0** passed.
+5. **Problems:** visual browser behavior is `UNKNOWN` because Chromium is absent; 19 opt-in visual cases are skipped. Live/provider behavior and global worker liveness are `UNKNOWN`. Earlier full runs, including the interrupted 15% run, are not current acceptance. Owner still needs to rotate the Context7 credential exposed in diagnostic tool output; do not repeat its value.
+6. **Dependencies:** no code blocker remains. Browser QA needs Chromium; delivery requires the owner's separate integration instruction. No live call, production DB write, service restart, commit or push occurred.
+7. **Next step:** review the preserved dirty diff and, only on explicit instruction, commit the finished wave and push to `github`, then inspect fresh Linux/Windows CI.
+
+## Checkpoint - P58-B browser GREEN; release validation in progress
+
+- User continued release preparation after the readiness report. Four workers cover browser QA (Kepler), whole-diff review (Chandrasekhar), read-only CI audit (Newton), and operational handoff (Schrodinger). Ownership is recorded in P58-B queue history; all source/test workers are now read-only.
+- Chromium 159/v1255 is installed. Browser RED **6 failed, 13 passed/90.50s** came from visual-test timing and an outdated board context mock. Only `tests/ui_visual/test_dashboard_visual.py` changed; assertions are preserved and exact request/response/event checks added. Browser GREEN **19 passed/78.02s**; UI contract seam **80 passed/13.39s**. Visual artifacts/logs: `.zwork/p58b-browser-20261223-011737/`.
+- Existing P57-D full acceptance is historical for the updated test snapshot. A new full run with `TGFARM_VISUAL_QA=1` is active: `.zwork/p58b-full-20261223-012654/`, exec session `15923`. It records native exit and before/after manifests. Do not edit implementation/tests during this run.
+- Additional checks: desktop/auth/build identity **93 passed/11.69s**; disposable platform checks eight PASS outcomes; queue **138 tasks/0 problems**. Independent ops seam **63 passed, 4 xfailed/6.68s**, tempDB chain `terminal=held`, `outbound=0`, `post_stats=0`, `learning_memory=0`. These are offline facts.
+- CI audit: remote `github/main` = base `e96324a`, active runs **0** at 01:20+03. Baseline Linux/Windows CI, smoke and desktop artifact were inspected; none covers the new dirty wave. Recheck immediately before push, then inspect both jobs and a separate UI Visual QA dispatch on the delivered SHA.
+- Operator gates remain OPS-1/OPS-2/P41-B/P42-B. No production DB, credentials, real provider APIs or service processes were touched. Any `unknown/submitting/publish_unknown`, retained claim or ambiguous response is STOP without replay. HTTP 409 requires a fresh manual destination review; recovery requires quiescent workers and exact reviewed versions, and leaves `publish_unknown` until a separate retry decision.
+- Next: finish independent visual-test review and frozen full QA1, record preflight, commit the accepted wave, push only to `github/main`, and inspect new CI. Live deployment/publication remains separately controlled by the owner.
+
+## Checkpoint - 2026-12-23 P58-B accepted; integration candidate prepared
+
+1. **Result:** P57-B/C/D/P58-A/B accepted offline, P58-B `INTEGRATED` / `COORDINATOR_ACCEPTED`. Three independent agents reconfirmed review, remote CI state and open-card scope in parallel; source/test owners remain read-only. No code blocker remains in the queue.
+2. **Changes:** only the visual-test synchronization/context fixtures changed after P57-D acceptance. Existing assertions are preserved; precise payload/response, confirmation ordering and zero POST after cancellation are checked. API/S7/UI accepted fingerprints remain unchanged.
+3. **Integration:** drawer and review-board use the reviewed recovery context before confirmation. Recovery leaves `publish_unknown`; retry requires a separate reviewed action. Exact-token cleanup and late Telegram receipt evidence remain fenced. No live provider call, production DB write or service restart was used.
+4. **Verification:** full `TGFARM_VISUAL_QA=1 pytest -q`: **5717 passed, 0 failed, 18 skipped, 4 xfailed, 2 warnings / 780.80s**, native **0**, **526/526** manifest entries unchanged, current source drift **0**. Evidence: `.zwork/p58b-full-20261223-012654/`. Browser **19 passed / 78.02s**; UI contracts **80 passed / 13.39s**; desktop/auth/build identity **93 passed / 11.69s**; isolated ops seam **63 passed, 4 xfailed / 6.68s**. Independent visual review **ACCEPT**. Compileall, Node syntax, secret scan and diff-check passed; queue **138 tasks, 0 problems**.
+5. **Problems:** live/provider behavior and native PyWebView application E2E remain `UNKNOWN`. New-SHA CI and a new Windows artifact are pending integration; baseline CI does not cover this dirty wave. Two warnings are deprecations. Owner must rotate the previously exposed Context7 credential; never reproduce it.
+6. **Dependencies:** only **OPS-1, OPS-2, P41-B, P42-B** remain `BLOCKED`; six `VERIFIED` and three `CANCELLED` cards require no implementation. Ledger: **125 INTEGRATED + 6 VERIFIED + 4 BLOCKED + 3 CANCELLED = 138**, none RUNNING. Owner controls live restart/schema changes, local credentials/LLM consent and same-lineage source/metrics observations. On **2026-12-23**, the owner explicitly approved the prepared 24-file candidate's commit, push only to `github/main`, and CI/UI QA. This does not authorize live operations.
+7. **Next step:** commit the accepted staged wave, push only `github/main`, inspect Linux/Windows CI and dispatch UI Visual QA on its exact SHA. Remote head at **04:19+03** remains base `e96324a`, active/queued runs **0**. Do not repeat the complete local suite unless source/tests change or a new blocker is found.
